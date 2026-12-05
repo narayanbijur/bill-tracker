@@ -125,6 +125,7 @@ def init_db():
         "ALTER TABLE bills ADD COLUMN bill_kind TEXT DEFAULT 'Final'",
         "ALTER TABLE bills ADD COLUMN balance_bill_id INTEGER",
         "ALTER TABLE bills ADD COLUMN heading TEXT",
+        "ALTER TABLE payments ADD COLUMN tds_amount REAL DEFAULT 0",
     ]:
         try:
             con.execute(alter)
@@ -134,7 +135,8 @@ def init_db():
                 con.raw.rollback()
     con.execute(f"""CREATE TABLE IF NOT EXISTS payments (
         id {id_type}, bill_id INTEGER NOT NULL, pay_date TEXT, amount REAL NOT NULL,
-        mode TEXT, note TEXT, recorded_by TEXT, created_at TEXT, final_settlement INTEGER DEFAULT 0)""")
+        mode TEXT, note TEXT, recorded_by TEXT, created_at TEXT, final_settlement INTEGER DEFAULT 0,
+        tds_amount REAL DEFAULT 0)""")
     con.execute(f"""CREATE TABLE IF NOT EXISTS audit_log (
         id {id_type}, at TEXT NOT NULL, username TEXT NOT NULL,
         action TEXT NOT NULL, detail TEXT)""")
@@ -150,6 +152,15 @@ def init_db():
 def log_action(con, username, action, detail=""):
     con.execute("INSERT INTO audit_log (at, username, action, detail) VALUES (?,?,?,?)",
                 (now_ist().strftime("%Y-%m-%d %H:%M"), username, action, detail))
+
+
+def tds_by_bill(con):
+    """Total TDS deducted by clients per bill, from the payments table.
+
+    TDS is tax the client withheld, not money received: it reduces the
+    balance due but never counts towards amount_paid."""
+    return {r["bill_id"]: (r["t"] or 0) for r in con.execute(
+        "SELECT bill_id, COALESCE(SUM(tds_amount),0) AS t FROM payments GROUP BY bill_id").fetchall()}
 
 
 def check_pw(username, password):
@@ -612,13 +623,15 @@ password your admin gave you, then set your own here.</p>"""))
         clients = con.execute("SELECT COUNT(*) c FROM clients WHERE active=1").fetchone()["c"]
         recent = con.execute("""SELECT b.*, c.name AS cname FROM bills b
             JOIN clients c ON c.id=b.client_id ORDER BY b.id DESC LIMIT 5""").fetchall()
+        _tds = tds_by_bill(con)
         con.close()
         _money = [b for b in bills if (b["bill_kind"] or "Final") != "Pro forma"]
         billed = sum(b["total"] for b in _money)
         paid = sum(b["amount_paid"] or 0 for b in _money)
-        settled_writeoff = sum(b["total"] - (b["amount_paid"] or 0) for b in _money if b["status"] in ("Settled", "Balance billed"))
+        _tds_total = sum(_tds.get(b["id"], 0) for b in _money)
+        settled_writeoff = sum(b["total"] - (b["amount_paid"] or 0) - _tds.get(b["id"], 0) for b in _money if b["status"] in ("Settled", "Balance billed"))
         proforma_total = sum(b["total"] for b in bills if (b["bill_kind"] or "Final") == "Pro forma")
-        settled_writeoff = sum(b["total"] - (b["amount_paid"] or 0) for b in bills if b["status"] in ("Settled", "Balance billed"))
+        settled_writeoff = sum(b["total"] - (b["amount_paid"] or 0) - _tds.get(b["id"], 0) for b in bills if b["status"] in ("Settled", "Balance billed"))
         overdue = [b for b in bills if b["status"] == "Overdue"]
         from collections import defaultdict
         from datetime import date as _d
@@ -644,7 +657,7 @@ password your admin gave you, then set your own here.</p>"""))
                 continue
             days = (_d.fromisoformat(today) - _d.fromisoformat(b["due_date"])).days
             k = "0-30 days" if days <= 30 else "31-60 days" if days <= 60 else "60+ days"
-            aging[k] += (b["total"] - (b["amount_paid"] or 0))
+            aging[k] += (b["total"] - (b["amount_paid"] or 0) - _tds.get(b["id"], 0))
         aging_tr = "".join(f"<tr><td>{k}</td><td class='amt'>&#8377;{v:,.2f}</td></tr>" for k, v in aging.items())
         tr = "".join(f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td><a href='/clients/{r['client_id']}'>{esc(r['cname'])}</a></td>"
                      f"<td>{esc(r['period_label'])}</td><td class='amt'>&#8377;{r['total']:,.2f}</td>"
@@ -657,12 +670,12 @@ password your admin gave you, then set your own here.</p>"""))
             str_ = "".join(f"<tr><td>{esc(k)}</td><td>{v}</td></tr>" for k, v in sorted(sc.items()))
             str_recent = "".join(f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td>{esc(r['cname'])}</td><td>{esc(r['period_label'])}</td><td>{badge(r['status'])}</td></tr>" for r in recent)
             _mine = [b for b in bills if (b["bill_kind"] or "Final") != "Pro forma"]
-            _my_out = sum(b["total"] - (b["amount_paid"] or 0) for b in _mine if b["status"] not in ("Paid", "Settled", "Balance billed"))
+            _my_out = sum(b["total"] - (b["amount_paid"] or 0) - _tds.get(b["id"], 0) for b in _mine if b["status"] not in ("Paid", "Settled", "Balance billed"))
             con3 = db()
             _my_overdue = con3.execute("""SELECT b.*, c.name AS cname FROM bills b
                 JOIN clients c ON c.id=b.client_id WHERE b.status='Overdue' AND b.created_by=? ORDER BY b.due_date""", (u[0],)).fetchall()
             con3.close()
-            _overdue_rows = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - (b['amount_paid'] or 0)):,.2f}</td></tr>" for b in _my_overdue)
+            _overdue_rows = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - (b['amount_paid'] or 0) - _tds.get(b['id'], 0)):,.2f}</td></tr>" for b in _my_overdue)
             self.send_html(page("Dashboard", u, f"""<div class="kpis">
 <div class="kpi"><span>My outstanding</span><b class="red">&#8377;{_my_out:,.2f}</b></div></div>
 <p class="muted">Your bills only — firm totals are shown to admin only.</p>
@@ -677,7 +690,7 @@ password your admin gave you, then set your own here.</p>"""))
 <div class="kpi"><span>Active clients</span><b>{clients}</b></div>
 <div class="kpi"><span>Total billed</span><b class="purple">&#8377;{billed:,.2f}</b></div>
 <div class="kpi"><span>Paid</span><b class="green">&#8377;{paid:,.2f}</b></div>
-<div class="kpi"><span>Outstanding</span><b class="red">&#8377;{billed - paid - settled_writeoff:,.2f}</b></div></div>
+<div class="kpi"><span>Outstanding</span><b class="red">&#8377;{billed - paid - _tds_total - settled_writeoff:,.2f}</b></div></div>
 <p class="muted">Pro forma bills (not counted above): &#8377;{proforma_total:,.2f} — pro forma totals are shown separately and never added to billed or outstanding.</p>
 <div class="card"><b>Overdue bills: <span class="red">{len(overdue)}</span></b> &nbsp;|&nbsp;
 Check <a href="/not-billed">Not billed yet</a> before month-end so no company is missed.</div>
@@ -1024,17 +1037,19 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         if u[1] != "admin" and r["created_by"] != u[0]:
             return self.send_html(page("Bill", u, "<p>You can only see bills you put in.</p>"), 403)
         paid = r["amount_paid"] or 0
-        balance = r["total"] - paid
+        tds = sum((py["tds_amount"] or 0) for py in _pays)
+        balance = r["total"] - paid - tds
         _pay_rows = "".join(f"<tr><td>{esc(py['pay_date']) or '-'}</td><td class='amt'>&#8377;{py['amount']:,.2f}</td>"
+            f"<td class='amt'>&#8377;{(py['tds_amount'] or 0):,.2f}</td>"
             f"<td>{esc(py['mode']) or ''}</td><td>{esc(py['note']) or ''}</td><td>{esc(py['recorded_by']) or ''}</td>"
             f"<td>{'Final settlement' if py['final_settlement'] else ''}</td></tr>" for py in _pays)
         _pay_sum = sum(py["amount"] for py in _pays)
         if paid > _pay_sum + 0.01:
-            _pay_rows += f"<tr><td>-</td><td class='amt'>&#8377;{paid - _pay_sum:,.2f}</td><td colspan='4' class='muted'>Earlier payments (before payment history tracking)</td></tr>"
+            _pay_rows += f"<tr><td>-</td><td class='amt'>&#8377;{paid - _pay_sum:,.2f}</td><td class='amt'>&#8377;0.00</td><td colspan='4' class='muted'>Earlier payments (before payment history tracking)</td></tr>"
         _gst_rate = r["gst_percent"] or 0
         _pay_table = f"""<div class="card"><b>Payment history</b>
-<table><tr><th>Date</th><th style="text-align:right">Amount</th><th>Mode</th><th>Note</th><th>Recorded by</th><th></th></tr>{_pay_rows if _pay_rows else '<tr><td colspan="6" class="muted">No payments recorded yet.</td></tr>'}</table>
-<p class="muted">GST portion of a payment (at { _gst_rate:.0f}%): amount x {_gst_rate:.0f} / (100 + {_gst_rate:.0f}). For a part payment, that is the part-bill GST for that payment.</p></div>"""
+<table><tr><th>Date</th><th style="text-align:right">Amount</th><th style="text-align:right">TDS</th><th>Mode</th><th>Note</th><th>Recorded by</th><th></th></tr>{_pay_rows if _pay_rows else '<tr><td colspan="7" class="muted">No payments recorded yet.</td></tr>'}</table>
+<p class="muted">GST portion of a payment (at { _gst_rate:.0f}%): amount x {_gst_rate:.0f} / (100 + {_gst_rate:.0f}). For a part payment, that is the part-bill GST for that payment. TDS is tax the client deducted — it is not money received.</p></div>"""
         if u[1] != "admin":
             self.send_html(page(f"Invoice {r['bill_no']}", u, f"""<div class="card"><div class="invoice-head"><div>
 <h2>Invoice {esc(r['bill_no'])}</h2><p><b>{esc(r['heading'] or '')}</b></p><p class="muted">Period: {esc(r['period_label'])} | Fiscal year: {fiscal_year(r['bill_date'])} | Kind: {esc(r['bill_kind'] or 'Final')}</p>
@@ -1050,11 +1065,12 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <tr><td>GST ({r['gst_percent']:.0f}%)</td><td class="amt">&#8377;{r['total'] - r['amount']:,.2f}</td></tr>
 <tr><td><b>Total</b></td><td class="amt"><b>&#8377;{r['total']:,.2f}</b></td></tr>
 <tr><td>Paid</td><td class="amt">&#8377;{paid:,.2f}</td></tr>
+<tr><td>TDS deducted</td><td class="amt">&#8377;{tds:,.2f}</td></tr>
 <tr><td><b>Balance due</b></td><td class="amt"><b>&#8377;{balance if r['status'] != 'Settled' else 0:,.2f}</b></td></tr>
 {'<tr><td>Settled / written off</td><td class="amt">&#8377;' + format(balance, ',.2f') + '</td></tr>' if r['status'] == 'Settled' else ''}</table>
 {_pay_table}
 <p><button onclick="window.print()">Print / Save as PDF</button></p>
-{'<form method="post" action="/delete-bill" onsubmit="return confirm(\'Delete this bill? Its payment history is also removed. This cannot be undone.\')"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Delete bill (admin only)</button></form>' if u[1] == 'admin' else ''}
+{'<form method="post" action="/delete-bill" onsubmit="return confirm(\'Delete this bill? This cannot be undone.\')"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Delete bill</button></form>'}
 {'<form method="post" action="/convert-final"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Convert to final bill</button></form>' if (r['bill_kind'] or '') == 'Pro forma' else ''}
 {'<p class="muted">Balance billed separately as bill id ' + str(r['balance_bill_id']) + ' — this bill\'s remaining balance is tracked there, not here.</p>' if r['balance_bill_id'] else ''}
 {'<form method="post" action="/raise-balance-bill"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><p><input name="bill_date" type="date" value="' + now_ist().strftime("%Y-%m-%d") + '" required> <button>Raise separate bill for balance</button></p><p class="muted">Creates a new bill for this bill\'s remaining balance (same client, same GST %). This bill then becomes “Balance billed” so the balance is not counted twice. Use this only when the part payment is NOT a final settlement — if it is, tick final settlement on the payment instead.</p></form>' if r['status'] == 'Part-paid' else ''}
@@ -1062,12 +1078,13 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <div class="card"><b>Record payment</b>
 <form method="post" action="/bill-payment"><input type="hidden" name="bill_id" value="{bill_id}">
 <input name="amount" type="number" step="0.01" placeholder="Amount received" required>
+<input name="tds_amount" type="number" step="0.01" min="0" value="0" placeholder="TDS deducted by client">
 <input name="pay_date" type="date">
 <select name="mode"><option>Bank transfer</option><option>Cash</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
 <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
 <button>Record payment</button></form>
-<p class="muted">Recording the full balance marks the bill Paid; a part payment marks it Part-paid.</p></div>"""))
+<p class="muted">TDS deducted by the client is tax they withheld, not money received — it reduces the balance due but does not count as paid. Recording the full balance (received + TDS) marks the bill Paid; a part payment marks it Part-paid.</p></div>"""))
             return
         body = f"""<div class="card"><div class="invoice-head"><div>
 <h2>Invoice {esc(r['bill_no'])}</h2><p><b>{esc(r['heading'] or '')}</b></p><p class="muted">Period: {esc(r['period_label'])} | Fiscal year: {fiscal_year(r['bill_date'])} | Kind: {esc(r['bill_kind'] or 'Final')}</p>
@@ -1083,6 +1100,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <tr><td>GST ({r['gst_percent']:.0f}%)</td><td class="amt">&#8377;{r['total'] - r['amount']:,.2f}</td></tr>
 <tr><td><b>Total</b></td><td class="amt"><b>&#8377;{r['total']:,.2f}</b></td></tr>
 <tr><td>Paid</td><td class="amt">&#8377;{paid:,.2f}</td></tr>
+<tr><td>TDS deducted</td><td class="amt">&#8377;{tds:,.2f}</td></tr>
 <tr><td><b>Balance due</b></td><td class="amt"><b>&#8377;{balance if r['status'] != 'Settled' else 0:,.2f}</b></td></tr>
 {'<tr><td>Settled / written off</td><td class="amt">&#8377;' + format(balance, ',.2f') + '</td></tr>' if r['status'] == 'Settled' else ''}</table>
 {_pay_table}
@@ -1094,12 +1112,13 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <div class="card"><b>Record payment</b>
 <form method="post" action="/bill-payment"><input type="hidden" name="bill_id" value="{bill_id}">
 <input name="amount" type="number" step="0.01" placeholder="Amount received" required>
+<input name="tds_amount" type="number" step="0.01" min="0" value="0" placeholder="TDS deducted by client">
 <input name="pay_date" type="date">
 <select name="mode"><option>Bank transfer</option><option>Cash</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
 <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
 <button>Record payment</button></form>
-<p class="muted">Recording the full balance marks the bill Paid; a part payment marks it Part-paid.</p></div>"""
+<p class="muted">TDS deducted by the client is tax they withheld, not money received — it reduces the balance due but does not count as paid. Recording the full balance (received + TDS) marks the bill Paid; a part payment marks it Part-paid.</p></div>"""
         self.send_html(page(f"Invoice {r['bill_no']}", u, body))
 
     def client_detail_page(self, u, cid):
@@ -1112,11 +1131,13 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             bills = con.execute("""SELECT * FROM bills WHERE client_id=? AND created_by=? ORDER BY id DESC""", (cid, u[0])).fetchall()
         else:
             bills = con.execute("""SELECT * FROM bills WHERE client_id=? ORDER BY id DESC""", (cid,)).fetchall()
+        _tds = tds_by_bill(con)
         con.close()
         _money = [b for b in bills if (b["bill_kind"] or "Final") != "Pro forma"]
         billed = sum(b["total"] for b in _money)
         paid = sum(b["amount_paid"] or 0 for b in _money)
-        settled_writeoff = sum(b["total"] - (b["amount_paid"] or 0) for b in _money if b["status"] in ("Settled", "Balance billed"))
+        tds = sum(_tds.get(b["id"], 0) for b in _money)
+        settled_writeoff = sum(b["total"] - (b["amount_paid"] or 0) - _tds.get(b["id"], 0) for b in _money if b["status"] in ("Settled", "Balance billed"))
         proforma_total = sum(b["total"] for b in bills if (b["bill_kind"] or "Final") == "Pro forma")
         tr = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['heading'] or '')}</td><td>{esc(b['period_label'])}</td><td>{fiscal_year(b['bill_date'])}</td>"
                      f"<td>{esc(b['bill_date'])}</td><td class='amt'>&#8377;{b['total']:,.2f}</td>"
@@ -1133,8 +1154,9 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <table><tr><th>Bill</th><th>Heading</th><th>Period</th><th>Fiscal year</th><th>Date</th><th style="text-align:right">Total</th><th style="text-align:right">Paid</th><th>Status</th><th>Issued by</th><th>Put in</th></tr>{tr}</table>
 <table class="totals"><tr><td><b>Total for this client</b></td><td class="amt"><b>&#8377;{billed:,.2f}</b></td></tr>
 <tr><td>Paid</td><td class="amt">&#8377;{paid:,.2f}</td></tr>
+<tr><td>TDS deducted</td><td class="amt">&#8377;{tds:,.2f}</td></tr>
 <tr><td>Settled / written off for this client</td><td class="amt">&#8377;{settled_writeoff:,.2f}</td></tr>
-<tr><td><b>Outstanding for this client</b></td><td class="amt"><b>&#8377;{billed - paid - settled_writeoff:,.2f}</b></td></tr>
+<tr><td><b>Outstanding for this client</b></td><td class="amt"><b>&#8377;{billed - paid - tds - settled_writeoff:,.2f}</b></td></tr>
 <tr><td>Pro forma for this client (not in totals above)</td><td class="amt">&#8377;{proforma_total:,.2f}</td></tr></table>
 <p class="muted">This is money for this one client only — the Dashboard never totals across all clients for staff.</p></div>"""
         self.send_html(page(c["name"], u, body))
@@ -1270,14 +1292,14 @@ Staff cannot change their own password — only an admin can, from this page.</p
             FROM bills b JOIN clients c ON c.id=b.client_id ORDER BY b.id""").fetchall()
         clients = con.execute("SELECT * FROM clients ORDER BY name").fetchall()
         activity = con.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 500").fetchall()
-        pays = con.execute("""SELECT b.bill_no, c.name, p.pay_date, p.amount, p.mode, p.note, p.recorded_by, p.final_settlement
+        pays = con.execute("""SELECT b.bill_no, c.name, p.pay_date, p.amount, p.tds_amount, p.mode, p.note, p.recorded_by, p.final_settlement
             FROM payments p JOIN bills b ON b.id=p.bill_id JOIN clients c ON c.id=b.client_id ORDER BY p.id""").fetchall()
         con.close()
         bills = [dict(b, _fy=fiscal_year(b["bill_date"])) for b in bills]
         sheet("Bills", ["Bill no", "Client", "Period", "Fiscal year", "Date", "Due", "Amount", "GST %", "Total", "Paid", "Status", "Notes", "Created by", "Issued by", "Heading"],
               bills, ["bill_no", "name", "period_label", "_fy", "bill_date", "due_date", "amount", "gst_percent", "total", "amount_paid", "status", "notes", "created_by", "issued_by", "heading"])
-        sheet("Payments", ["Bill no", "Client", "Date", "Amount", "Mode", "Note", "Recorded by", "Final settlement"],
-              pays, ["bill_no", "name", "pay_date", "amount", "mode", "note", "recorded_by", "final_settlement"])
+        sheet("Payments", ["Bill no", "Client", "Date", "Amount", "TDS", "Mode", "Note", "Recorded by", "Final settlement"],
+              pays, ["bill_no", "name", "pay_date", "amount", "tds_amount", "mode", "note", "recorded_by", "final_settlement"])
         sheet("Clients", ["Client", "GSTIN", "Contact", "Phone", "Email", "Office", "Cycle", "Fee", "Active", "Created by"],
               clients, ["name", "gstin", "contact", "phone", "email", "office", "cycle", "fee", "active", "created_by"])
         sheet("Activity", ["When", "Staff", "Action", "Detail"],
@@ -1351,18 +1373,30 @@ Staff cannot change their own password — only an admin can, from this page.</p
                     return self.send_html(page("Record payment", u, "<p>You can only record payments on bills you put in.</p>"), 403)
             r = con.execute("SELECT total, amount_paid FROM bills WHERE id=?", (int(f["bill_id"]),)).fetchone()
             if r:
-                new_paid = (r["amount_paid"] or 0) + float(f["amount"])
+                try:
+                    amt = float(f.get("amount") or 0)
+                    tds = float(f.get("tds_amount") or 0)
+                except ValueError:
+                    con.close()
+                    return self.send_html(page("Record payment", u, "<p class='red'>The amount received and the TDS must be numbers.</p>"), 400)
+                tds_so_far = con.execute("SELECT COALESCE(SUM(tds_amount),0) AS t FROM payments WHERE bill_id=?", (int(f["bill_id"]),)).fetchone()["t"] or 0
+                remaining = r["total"] - (r["amount_paid"] or 0) - tds_so_far
+                if amt <= 0 or tds < 0 or amt + tds > remaining + 0.01:
+                    con.close()
+                    return self.send_html(page("Record payment", u, f"<p class='red'>Amount received plus TDS (Rs {amt + tds:,.2f}) is more than the balance due on this bill (Rs {remaining:,.2f}). Check the figures and try again — nothing was recorded.</p>"), 400)
+                new_paid = (r["amount_paid"] or 0) + amt
+                new_tds = tds_so_far + tds
                 if f.get("final_settlement"):
                     status = "Settled"
                 else:
-                    status = "Paid" if new_paid >= r["total"] - 0.01 else "Part-paid"
+                    status = "Paid" if new_paid + new_tds >= r["total"] - 0.01 else "Part-paid"
                 con.execute("UPDATE bills SET amount_paid=?, status=? WHERE id=?", (new_paid, status, int(f["bill_id"])))
-                con.execute("""INSERT INTO payments (bill_id, pay_date, amount, mode, note, recorded_by, created_at, final_settlement)
-                    VALUES (?,?,?,?,?,?,?,?)""",
-                    (int(f["bill_id"]), f.get("pay_date") or now_ist().strftime("%Y-%m-%d"), float(f["amount"]),
+                con.execute("""INSERT INTO payments (bill_id, pay_date, amount, mode, note, recorded_by, created_at, final_settlement, tds_amount)
+                    VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (int(f["bill_id"]), f.get("pay_date") or now_ist().strftime("%Y-%m-%d"), amt,
                      f.get("mode", ""), f.get("note", ""), u[0], now_ist().strftime("%Y-%m-%d %H:%M"),
-                     1 if f.get("final_settlement") else 0))
-                log_action(con, u[0], "Recorded payment", f"Bill id {f['bill_id']}: Rs {f['amount']} -> {status}" + (" (final settlement, balance Rs " + format(r["total"] - new_paid, ",.2f") + " accepted)" if status == "Settled" else ""))
+                     1 if f.get("final_settlement") else 0, tds))
+                log_action(con, u[0], "Recorded payment", f"Bill id {f['bill_id']}: Rs {amt:,.2f} received" + (f" + Rs {tds:,.2f} TDS deducted" if tds else "") + f" -> {status}" + (" (final settlement, balance Rs " + format(r["total"] - new_paid - new_tds, ",.2f") + " accepted)" if status == "Settled" else ""))
                 con.commit()
             con.close()
             return self.redirect(f"/bills/{f['bill_id']}")
@@ -1409,7 +1443,8 @@ Staff cannot change their own password — only an admin can, from this page.</p
                 if bill["status"] == "Settled":
                     con.close()
                     return self.send_html(page("Balance bill", u, "<p>This bill is already settled — there is no balance to bill separately.</p>"), 400)
-                balance = round(bill["total"] - (bill["amount_paid"] or 0), 2)
+                _tds_total = con.execute("SELECT COALESCE(SUM(tds_amount),0) AS t FROM payments WHERE bill_id=?", (bill["id"],)).fetchone()["t"] or 0
+                balance = round(bill["total"] - (bill["amount_paid"] or 0) - _tds_total, 2)
                 if balance <= 0:
                     con.close()
                     return self.send_html(page("Balance bill", u, "<p>There is no balance left on this bill.</p>"), 400)
@@ -1422,7 +1457,7 @@ Staff cannot change their own password — only an admin can, from this page.</p
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (new_no, bill["client_id"], bill["period_label"], f.get("bill_date") or now_ist().strftime("%Y-%m-%d"),
                      bill["due_date"], amt, gst, balance, "Draft",
-                     f"Balance bill for {bill['bill_no']} (part payment Rs {bill['amount_paid']:,.2f} received, balance Rs {balance:,.2f})",
+                     f"Balance bill for {bill['bill_no']} (part payment Rs {bill['amount_paid']:,.2f} received" + (f", TDS Rs {_tds_total:,.2f} deducted" if _tds_total else "") + f", balance Rs {balance:,.2f})",
                      u[0], bill["issued_by"] or "", now_ist().strftime("%Y-%m-%d %H:%M"), bill["bill_kind"] or "Final",
                      (("Balance — " + bill["heading"]) if bill["heading"] else "Balance bill")))
                 new_id = cur.lastrowid if hasattr(cur, "lastrowid") else con.execute("SELECT id FROM bills WHERE bill_no=?", (new_no,)).fetchone()["id"]
@@ -1430,11 +1465,22 @@ Staff cannot change their own password — only an admin can, from this page.</p
                 log_action(con, u[0], "Raised balance bill", f"{bill['bill_no']} -> {new_no} for balance Rs {balance:,.2f}")
                 con.commit(); con.close()
                 return self.redirect(f"/bills/{new_id}")
-            if path == "/delete-bill" and u[1] == "admin":
+            if path == "/delete-bill":
+                _b = con.execute("SELECT * FROM bills WHERE id=?", (int(f["bill_id"]),)).fetchone()
+                if not _b:
+                    con.close()
+                    return self.send_html(page("Bill not found", u, "<p>No such bill.</p>"), 404)
+                if u[1] != "admin" and _b["created_by"] != u[0]:
+                    con.close()
+                    return self.send_html(page("Delete bill", u, "<p>You can only delete bills you put in.</p>"), 403)
+                if u[1] != "admin":
+                    _np = con.execute("SELECT COUNT(*) c FROM payments WHERE bill_id=?", (int(f["bill_id"]),)).fetchone()["c"]
+                    if _np:
+                        con.close()
+                        return self.send_html(page("Delete bill", u, f"<p>This bill has payment(s) recorded — ask the admin to delete it.</p><p><a href='/bills/{f['bill_id']}'>Back to bill</a></p>"), 400)
                 con.execute("DELETE FROM payments WHERE bill_id=?", (int(f["bill_id"]),))
-                _bn = con.execute("SELECT bill_no FROM bills WHERE id=?", (int(f["bill_id"]),)).fetchone()
                 con.execute("DELETE FROM bills WHERE id=?", (int(f["bill_id"]),))
-                log_action(con, u[0], "Deleted bill", _bn["bill_no"] if _bn else str(f["bill_id"]))
+                log_action(con, u[0], "Deleted bill", _b["bill_no"])
                 con.commit(); con.close()
                 return self.redirect("/bills")
             if path == "/delete-client":
