@@ -1077,8 +1077,8 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <p class="muted">This bill only — no totals across clients are shown on the Dashboard.</p></div>
 <div class="card"><b>Record payment</b>
 <form method="post" action="/bill-payment"><input type="hidden" name="bill_id" value="{bill_id}">
-<input name="amount" type="number" step="0.01" placeholder="Amount received" required>
-<input name="tds_amount" type="number" step="0.01" min="0" value="0" placeholder="TDS deducted by client">
+<label style="display:block">Amount received (₹)<br><input name="amount" type="number" step="0.01" placeholder="Amount received" required></label>
+<label style="display:block">TDS deducted by client (₹)<br><input name="tds_amount" type="number" step="0.01" min="0" value="0" placeholder="TDS deducted by client"></label>
 <input name="pay_date" type="date">
 <select name="mode"><option>Bank transfer</option><option>Cash</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
@@ -1111,8 +1111,8 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 {'<form method="post" action="/raise-balance-bill"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><p><input name="bill_date" type="date" value="' + now_ist().strftime("%Y-%m-%d") + '" required> <button>Raise separate bill for balance</button></p><p class="muted">Creates a new bill for this bill\'s remaining balance (same client, same GST %). This bill then becomes “Balance billed” so the balance is not counted twice. Use this only when the part payment is NOT a final settlement — if it is, tick final settlement on the payment instead.</p></form>' if r['status'] == 'Part-paid' else ''}</div>
 <div class="card"><b>Record payment</b>
 <form method="post" action="/bill-payment"><input type="hidden" name="bill_id" value="{bill_id}">
-<input name="amount" type="number" step="0.01" placeholder="Amount received" required>
-<input name="tds_amount" type="number" step="0.01" min="0" value="0" placeholder="TDS deducted by client">
+<label style="display:block">Amount received (₹)<br><input name="amount" type="number" step="0.01" placeholder="Amount received" required></label>
+<label style="display:block">TDS deducted by client (₹)<br><input name="tds_amount" type="number" step="0.01" min="0" value="0" placeholder="TDS deducted by client"></label>
 <input name="pay_date" type="date">
 <select name="mode"><option>Bank transfer</option><option>Cash</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
