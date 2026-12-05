@@ -248,7 +248,7 @@ button:hover{{transform:translateY(-1px);box-shadow:0 8px 20px rgba(37,99,235,.4
 <div class="brand">Narayan Bijur<br><span>Bill Tracker</span></div>
 <a href="/dashboard">Dashboard</a><a href="/clients">Clients</a><a href="/import-clients">Import clients</a><a href="/bills">Bills</a>
 <a href="/not-billed">Not billed yet</a><a href="/export.csv">Export CSV</a><a href="/export.xlsx">Export Excel</a>
-<a href="/users">Users</a><a href="/activity">Activity — who did what</a>{'<a href="/change-password">Change password</a>' if user[1] == 'admin' else ''}
+<a href="/users">Users</a><a href="/activity">Activity — who did what</a>{'<a href="/yoy-payments">Year-on-Year Payments</a><a href="/change-password">Change password</a>' if user[1] == 'admin' else ''}
 <a href="/logout">Logout ({esc(user[0])})</a></aside>"""
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -334,6 +334,10 @@ Password <input type="password" name="password" required></p>
             return self.bills_page(u, qs)
         if path == "/not-billed":
             return self.not_billed_page(u)
+        if path == "/yoy-payments":
+            if u[1] != "admin":
+                return self.send_html(page("Year-on-Year Payments", u, "<p>Only an admin can see year-on-year payments.</p>"), 403)
+            return self.yoy_payments_page(u, qs)
         if path == "/users":
             return self.users_page(u)
         if path == "/activity":
@@ -459,11 +463,128 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <table><tr><th>Age</th><th style="text-align:right">Outstanding</th></tr>{aging_tr}</table></div>
 <div class="card"><b>Billed by fiscal year</b>
 <table><tr><th>Fiscal year</th><th style="text-align:right">Billed</th></tr>{fy_tr}</table></div>
+<div class="card"><b>Year-on-year payments</b> — money actually received each financial year, per company and for the whole firm, so you can see at a glance whether the firm is growing. <a href="/yoy-payments">Open the year-on-year tracker</a> (admin only).</div>
 <div class="card"><b>Billed by firm name</b>
 <table><tr><th>Firm</th><th style="text-align:right">Billed</th></tr>{"".join(f"<tr><td>{esc(k or '(not set)')}</td><td class='amt'>&#8377;{v:,.2f}</td></tr>" for k, v in sorted(((lambda d: d)(__import__('collections').defaultdict(float, {kk: sum(b['total'] for b in _money if (b['issued_by'] or '') == kk) for kk in {bb['issued_by'] or '' for bb in _money}}))).items(), key=lambda x: -x[1]))}</table></div>
 <div class="card"><b>Recent bills</b>
 <table><tr><th>Bill</th><th>Client</th><th>Period</th><th style="text-align:right">Total</th><th>Status</th></tr>{tr}</table></div>"""
         self.send_html(page("Dashboard", u, body))
+
+    def yoy_payments_page(self, u, qs):
+        """Admin-only year-on-year payments tracker.
+
+        Payments are grouped by the financial year (April-March) of the
+        date the payment was received, using the payments table, so part
+        payments count too. Payments on pro forma bills are not counted,
+        matching the Dashboard totals. Older bills whose amount_paid is
+        higher than their tracked payment rows (recorded before payment
+        history tracking existed) have the difference counted in the
+        financial year of the bill, and that is noted on the page.
+        """
+        from collections import defaultdict
+        con = db()
+        clients = {r["id"]: r["name"] for r in con.execute("SELECT id, name FROM clients").fetchall()}
+        rows = con.execute("""SELECT p.amount AS amt, p.pay_date AS pay_date,
+            b.bill_date AS bill_date, c.id AS cid
+            FROM payments p JOIN bills b ON b.id=p.bill_id
+            JOIN clients c ON c.id=b.client_id
+            WHERE b.bill_kind IS NULL OR b.bill_kind <> 'Pro forma'""").fetchall()
+        bills = con.execute("""SELECT b.id, b.client_id, b.bill_date, b.amount_paid,
+            COALESCE(SUM(p.amount), 0) AS tracked
+            FROM bills b LEFT JOIN payments p ON p.bill_id=b.id
+            WHERE b.bill_kind IS NULL OR b.bill_kind <> 'Pro forma'
+            GROUP BY b.id, b.client_id, b.bill_date, b.amount_paid""").fetchall()
+        con.close()
+        per_client = defaultdict(lambda: defaultdict(float))
+        legacy = False
+        for r in rows:
+            fy = fiscal_year(r["pay_date"] or "") or fiscal_year(r["bill_date"] or "")
+            if fy:
+                per_client[r["cid"]][fy] += r["amt"] or 0
+        for b in bills:
+            diff = (b["amount_paid"] or 0) - (b["tracked"] or 0)
+            if diff > 0.01:
+                fy = fiscal_year(b["bill_date"] or "")
+                if fy:
+                    per_client[b["client_id"]][fy] += diff
+                    legacy = True
+        if not per_client:
+            return self.send_html(page("Year-on-Year Payments", u, """<div class="card">
+<p><b>No payments recorded yet.</b> Record a payment on a bill and it will show here, grouped by financial year (April–March), per company and for the whole firm.</p></div>"""))
+        fys = sorted({fy for d in per_client.values() for fy in d})
+        firm = {fy: sum(d.get(fy, 0) for d in per_client.values()) for fy in fys}
+
+        def growth_rows(vals):
+            out, prev = [], None
+            for fy in fys:
+                v = vals.get(fy, 0)
+                if prev is None:
+                    out.append((fy, v, None))
+                elif prev > 0:
+                    out.append((fy, v, (v - prev) / prev * 100))
+                else:
+                    out.append((fy, v, None))
+                prev = v
+            return out
+
+        def bars(vals):
+            mx = max(vals.values()) if vals else 1
+            if mx <= 0:
+                mx = 1
+            return "".join(
+                f"<div class='bar-wrap'><div class='bar' style='height:{vals.get(fy, 0) / mx * 100:.0f}%'></div>"
+                f"FY {esc(fy)}<br>&#8377;{vals.get(fy, 0):,.0f}</div>" for fy in fys)
+
+        def fy_table(vals):
+            tr = ""
+            for fy, v, g in growth_rows(vals):
+                if g is None:
+                    chg = "<span class='muted'>—</span>"
+                else:
+                    cls = "green" if g >= 0 else "red"
+                    chg = f"<span class='{cls}'>{g:+.1f}%</span>"
+                tr += f"<tr><td>FY {esc(fy)}</td><td class='amt'>&#8377;{v:,.2f}</td><td class='amt'>{chg}</td></tr>"
+            return (f"<table><tr><th>Financial year</th><th style='text-align:right'>Payments received</th>"
+                    f"<th style='text-align:right'>Change vs previous year</th></tr>{tr}</table>")
+
+        firm_total = sum(firm.values())
+        latest, previous = fys[-1], fys[-2] if len(fys) > 1 else None
+        if previous and firm.get(previous, 0) > 0:
+            g = (firm[latest] - firm[previous]) / firm[previous] * 100
+            headline = (f"Total received in FY {esc(latest)} so far: <b>&#8377;{firm[latest]:,.2f}</b> — "
+                        f"<span class='{'green' if g >= 0 else 'red'}'>{g:+.1f}% vs FY {esc(previous)}</span>. "
+                        f"All years together: <b>&#8377;{firm_total:,.2f}</b>.")
+        else:
+            headline = f"Total received in FY {esc(latest)} so far: <b>&#8377;{firm[latest]:,.2f}</b>. All years together: <b>&#8377;{firm_total:,.2f}</b>."
+
+        totals = {cid: sum(d.values()) for cid, d in per_client.items()}
+        sel_raw = qs.get("client", [""])[0]
+        sel = int(sel_raw) if sel_raw.isdigit() and int(sel_raw) in per_client else max(totals, key=totals.get)
+        opts = "".join(
+            f"<option value='{cid}' {'selected' if cid == sel else ''}>{esc(clients.get(cid, ''))} (&#8377;{totals[cid]:,.0f})</option>"
+            for cid in sorted(totals, key=totals.get, reverse=True))
+        sum_tr = ""
+        for cid in sorted(totals, key=totals.get, reverse=True):
+            cells = "".join(f"<td class='amt'>&#8377;{per_client[cid].get(fy, 0):,.0f}</td>" for fy in fys)
+            sum_tr += (f"<tr><td><a href='/yoy-payments?client={cid}'>{esc(clients.get(cid, ''))}</a></td>{cells}"
+                       f"<td class='amt'><b>&#8377;{totals[cid]:,.0f}</b></td></tr>")
+        sum_head = "".join(f"<th style='text-align:right'>FY {esc(fy)}</th>" for fy in fys)
+        note = ("<p class='muted'>Payments are grouped by the date the payment was received, financial year April–March. "
+                "Part payments are included; payments on pro forma bills are not counted. "
+                "A company with no payment in a year shows &#8377;0 for that year.</p>")
+        if legacy:
+            note += ("<p class='muted'>Some older payments were recorded before payment history tracking existed — "
+                     "those are counted in the financial year of the bill.</p>")
+        body = f"""<div class="card"><b>Whole firm — payments received per financial year</b>
+<p>{headline}</p><div class="chart">{bars(firm)}</div>{fy_table(firm)}</div>
+<div class="card"><b>Per company</b>
+<form method="get" action="/yoy-payments"><select name="client" onchange="this.form.submit()">{opts}</select></form>
+<div class="chart">{bars(per_client[sel])}</div>{fy_table(per_client[sel])}</div>
+<div class="card"><b>All companies — payments by financial year</b>
+<table><tr><th>Company</th>{sum_head}<th style="text-align:right">Total</th></tr>{sum_tr}</table>
+{note}
+<p class="muted">Admin only — staff cannot see this page, its data, or a link to it.</p></div>"""
+        self.send_html(page("Year-on-Year Payments", u, body))
 
     def clients_page(self, u):
         con = db()
