@@ -163,6 +163,62 @@ def tds_by_bill(con):
         "SELECT bill_id, COALESCE(SUM(tds_amount),0) AS t FROM payments GROUP BY bill_id").fetchall()}
 
 
+# Bills still open for payment: sent and awaiting money. An Overdue bill
+# is a Sent bill gone past its due date, so it stays outstanding too.
+OPEN_STATUSES = ("Sent", "Part-paid", "Overdue")
+
+
+def counts_toward_billing(bill):
+    """A bill counts toward billed / outstanding / paid only once it has
+    been sent: any status except Draft, for both Final and pro forma
+    bills. A Draft bill counts nowhere until its status becomes Sent."""
+    return (bill["status"] or "") != "Draft"
+
+
+def cash_by_bill(con):
+    """Cash actually received per bill, from the payments table.
+
+    This is the money-received figure: TDS lives in payments.tds_amount
+    and is never counted here."""
+    return {r["bill_id"]: (r["t"] or 0) for r in con.execute(
+        "SELECT bill_id, COALESCE(SUM(amount),0) AS t FROM payments GROUP BY bill_id").fetchall()}
+
+
+def _cash_received(bill, cash):
+    """Cash received on one bill.
+
+    Normally identical to SUM(payments.amount) for the bill — /bill-payment
+    updates amount_paid in the same step as it records the payment row.
+    Bills recorded before payment history tracking existed can carry a
+    higher amount_paid with no payment rows; that cash was still received,
+    so the bill's own amount_paid wins when it is higher."""
+    return max(bill["amount_paid"] or 0, cash.get(bill["id"], 0))
+
+
+def billing_totals(bills, cash, tds):
+    """Billed / paid / outstanding for a list of bill rows, by status.
+
+    - Billed: totals of every bill that is not a Draft (Sent, Part-paid,
+      Paid, Overdue, Settled, Balance billed), Final and pro forma alike.
+    - Paid: cash actually received on those bills (never TDS, never
+      bill totals).
+    - Outstanding: total - cash - TDS on bills still open for payment
+      (Sent, Part-paid, Overdue). Paid, Settled and Balance billed
+      bills contribute zero.
+    - Settled / written off: the remainder on Settled and Balance billed
+      bills, shown separately and never outstanding."""
+    counted = [b for b in bills if counts_toward_billing(b)]
+    billed = sum(b["total"] for b in counted)
+    paid = sum(_cash_received(b, cash) for b in counted)
+    tds_total = sum(tds.get(b["id"], 0) for b in counted)
+    writeoff = sum(b["total"] - _cash_received(b, cash) - tds.get(b["id"], 0)
+                   for b in counted if b["status"] in ("Settled", "Balance billed"))
+    outstanding = sum(b["total"] - _cash_received(b, cash) - tds.get(b["id"], 0)
+                      for b in counted if b["status"] in OPEN_STATUSES)
+    return {"billed": billed, "paid": paid, "tds": tds_total,
+            "writeoff": writeoff, "outstanding": outstanding}
+
+
 def check_pw(username, password):
     con = db()
     row = con.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
@@ -624,14 +680,12 @@ password your admin gave you, then set your own here.</p>"""))
         recent = con.execute("""SELECT b.*, c.name AS cname FROM bills b
             JOIN clients c ON c.id=b.client_id ORDER BY b.id DESC LIMIT 5""").fetchall()
         _tds = tds_by_bill(con)
+        _cash = cash_by_bill(con)
         con.close()
-        _money = [b for b in bills if (b["bill_kind"] or "Final") != "Pro forma"]
-        billed = sum(b["total"] for b in _money)
-        paid = sum(b["amount_paid"] or 0 for b in _money)
-        _tds_total = sum(_tds.get(b["id"], 0) for b in _money)
-        settled_writeoff = sum(b["total"] - (b["amount_paid"] or 0) - _tds.get(b["id"], 0) for b in _money if b["status"] in ("Settled", "Balance billed"))
-        proforma_total = sum(b["total"] for b in bills if (b["bill_kind"] or "Final") == "Pro forma")
-        settled_writeoff = sum(b["total"] - (b["amount_paid"] or 0) - _tds.get(b["id"], 0) for b in bills if b["status"] in ("Settled", "Balance billed"))
+        _money = [b for b in bills if counts_toward_billing(b)]
+        _tot = billing_totals(bills, _cash, _tds)
+        billed, paid, outstanding = _tot["billed"], _tot["paid"], _tot["outstanding"]
+        draft_total = sum(b["total"] for b in bills if (b["status"] or "") == "Draft")
         overdue = [b for b in bills if b["status"] == "Overdue"]
         from collections import defaultdict
         from datetime import date as _d
@@ -640,7 +694,7 @@ password your admin gave you, then set your own here.</p>"""))
             by_period[b["period_label"]] += b["total"]
         con2 = db()
         top = con2.execute("""SELECT c.name AS n, SUM(b.total) AS t FROM bills b
-            JOIN clients c ON c.id=b.client_id WHERE b.bill_kind IS NULL OR b.bill_kind <> 'Pro forma' GROUP BY c.name ORDER BY t DESC LIMIT 5""").fetchall()
+            JOIN clients c ON c.id=b.client_id WHERE b.status <> 'Draft' GROUP BY c.name ORDER BY t DESC LIMIT 5""").fetchall()
         con2.close()
         periods = sorted(by_period)[-6:]
         mx = max(by_period.values()) if by_period else 1
@@ -657,7 +711,7 @@ password your admin gave you, then set your own here.</p>"""))
                 continue
             days = (_d.fromisoformat(today) - _d.fromisoformat(b["due_date"])).days
             k = "0-30 days" if days <= 30 else "31-60 days" if days <= 60 else "60+ days"
-            aging[k] += (b["total"] - (b["amount_paid"] or 0) - _tds.get(b["id"], 0))
+            aging[k] += (b["total"] - _cash_received(b, _cash) - _tds.get(b["id"], 0))
         aging_tr = "".join(f"<tr><td>{k}</td><td class='amt'>&#8377;{v:,.2f}</td></tr>" for k, v in aging.items())
         tr = "".join(f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td><a href='/clients/{r['client_id']}'>{esc(r['cname'])}</a></td>"
                      f"<td>{esc(r['period_label'])}</td><td class='amt'>&#8377;{r['total']:,.2f}</td>"
@@ -669,13 +723,13 @@ password your admin gave you, then set your own here.</p>"""))
             sc = _C(b["status"] for b in bills)
             str_ = "".join(f"<tr><td>{esc(k)}</td><td>{v}</td></tr>" for k, v in sorted(sc.items()))
             str_recent = "".join(f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td>{esc(r['cname'])}</td><td>{esc(r['period_label'])}</td><td>{badge(r['status'])}</td></tr>" for r in recent)
-            _mine = [b for b in bills if (b["bill_kind"] or "Final") != "Pro forma"]
-            _my_out = sum(b["total"] - (b["amount_paid"] or 0) - _tds.get(b["id"], 0) for b in _mine if b["status"] not in ("Paid", "Settled", "Balance billed"))
+            _mine = [b for b in bills if counts_toward_billing(b)]
+            _my_out = billing_totals(_mine, _cash, _tds)["outstanding"]
             con3 = db()
             _my_overdue = con3.execute("""SELECT b.*, c.name AS cname FROM bills b
                 JOIN clients c ON c.id=b.client_id WHERE b.status='Overdue' AND b.created_by=? ORDER BY b.due_date""", (u[0],)).fetchall()
             con3.close()
-            _overdue_rows = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - (b['amount_paid'] or 0) - _tds.get(b['id'], 0)):,.2f}</td></tr>" for b in _my_overdue)
+            _overdue_rows = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - _cash_received(b, _cash) - _tds.get(b['id'], 0)):,.2f}</td></tr>" for b in _my_overdue)
             self.send_html(page("Dashboard", u, f"""<div class="kpis">
 <div class="kpi"><span>My outstanding</span><b class="red">&#8377;{_my_out:,.2f}</b></div></div>
 <p class="muted">Your bills only — firm totals are shown to admin only.</p>
@@ -690,8 +744,8 @@ password your admin gave you, then set your own here.</p>"""))
 <div class="kpi"><span>Active clients</span><b>{clients}</b></div>
 <div class="kpi"><span>Total billed</span><b class="purple">&#8377;{billed:,.2f}</b></div>
 <div class="kpi"><span>Paid</span><b class="green">&#8377;{paid:,.2f}</b></div>
-<div class="kpi"><span>Outstanding</span><b class="red">&#8377;{billed - paid - _tds_total - settled_writeoff:,.2f}</b></div></div>
-<p class="muted">Pro forma bills (not counted above): &#8377;{proforma_total:,.2f} — pro forma totals are shown separately and never added to billed or outstanding.</p>
+<div class="kpi"><span>Outstanding</span><b class="red">&#8377;{outstanding:,.2f}</b></div></div>
+<p class="muted">Draft bills (not counted above): &#8377;{draft_total:,.2f} — a bill counts toward billed and outstanding from the day it is Sent, Final or pro forma.</p>
 <div class="card"><b>Overdue bills: <span class="red">{len(overdue)}</span></b> &nbsp;|&nbsp;
 Check <a href="/not-billed">Not billed yet</a> before month-end so no company is missed.</div>
 <div class="card"><b>Billed by period</b><div class="chart">{bars}</div></div>
@@ -713,8 +767,9 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 
         Payments are grouped by the financial year (April-March) of the
         date the payment was received, using the payments table, so part
-        payments count too. Payments on pro forma bills are not counted,
-        matching the Dashboard totals. Older bills whose amount_paid is
+        payments count too. Payments on pro forma bills are not counted
+        here; the Dashboard's Paid figure does include them once the bill
+        is Sent. Older bills whose amount_paid is
         higher than their tracked payment rows (recorded before payment
         history tracking existed) have the difference counted in the
         financial year of the bill, and that is noted on the page.
@@ -1132,13 +1187,12 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         else:
             bills = con.execute("""SELECT * FROM bills WHERE client_id=? ORDER BY id DESC""", (cid,)).fetchall()
         _tds = tds_by_bill(con)
+        _cash = cash_by_bill(con)
         con.close()
-        _money = [b for b in bills if (b["bill_kind"] or "Final") != "Pro forma"]
-        billed = sum(b["total"] for b in _money)
-        paid = sum(b["amount_paid"] or 0 for b in _money)
-        tds = sum(_tds.get(b["id"], 0) for b in _money)
-        settled_writeoff = sum(b["total"] - (b["amount_paid"] or 0) - _tds.get(b["id"], 0) for b in _money if b["status"] in ("Settled", "Balance billed"))
-        proforma_total = sum(b["total"] for b in bills if (b["bill_kind"] or "Final") == "Pro forma")
+        _tot = billing_totals(bills, _cash, _tds)
+        billed, paid, tds = _tot["billed"], _tot["paid"], _tot["tds"]
+        settled_writeoff, outstanding = _tot["writeoff"], _tot["outstanding"]
+        draft_total = sum(b["total"] for b in bills if (b["status"] or "") == "Draft")
         tr = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['heading'] or '')}</td><td>{esc(b['period_label'])}</td><td>{fiscal_year(b['bill_date'])}</td>"
                      f"<td>{esc(b['bill_date'])}</td><td class='amt'>&#8377;{b['total']:,.2f}</td>"
                      f"<td class='amt'>&#8377;{(b['amount_paid'] or 0):,.2f}</td><td>{badge(b['status'])}</td>"
@@ -1156,8 +1210,8 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <tr><td>Paid</td><td class="amt">&#8377;{paid:,.2f}</td></tr>
 <tr><td>TDS deducted</td><td class="amt">&#8377;{tds:,.2f}</td></tr>
 <tr><td>Settled / written off for this client</td><td class="amt">&#8377;{settled_writeoff:,.2f}</td></tr>
-<tr><td><b>Outstanding for this client</b></td><td class="amt"><b>&#8377;{billed - paid - tds - settled_writeoff:,.2f}</b></td></tr>
-<tr><td>Pro forma for this client (not in totals above)</td><td class="amt">&#8377;{proforma_total:,.2f}</td></tr></table>
+<tr><td><b>Outstanding for this client</b></td><td class="amt"><b>&#8377;{outstanding:,.2f}</b></td></tr>
+<tr><td>Draft bills for this client (not in totals above)</td><td class="amt">&#8377;{draft_total:,.2f}</td></tr></table>
 <p class="muted">This is money for this one client only — the Dashboard never totals across all clients for staff.</p></div>"""
         self.send_html(page(c["name"], u, body))
 
@@ -1287,17 +1341,29 @@ Staff cannot change their own password — only an admin can, from this page.</p
                 ws.append([r[c] for c in cols])
             for col in ws.columns:
                 ws.column_dimensions[col[0].column_letter].width = 18
-        bills = con.execute("""SELECT b.bill_no, c.name, b.period_label, b.bill_date, b.due_date,
+        bills = con.execute("""SELECT b.id, b.bill_no, c.name, b.period_label, b.bill_date, b.due_date,
             b.amount, b.gst_percent, b.total, b.amount_paid, b.status, b.notes, b.created_by, b.issued_by, b.heading
             FROM bills b JOIN clients c ON c.id=b.client_id ORDER BY b.id""").fetchall()
         clients = con.execute("SELECT * FROM clients ORDER BY name").fetchall()
         activity = con.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 500").fetchall()
         pays = con.execute("""SELECT b.bill_no, c.name, p.pay_date, p.amount, p.tds_amount, p.mode, p.note, p.recorded_by, p.final_settlement
             FROM payments p JOIN bills b ON b.id=p.bill_id JOIN clients c ON c.id=b.client_id ORDER BY p.id""").fetchall()
+        _cash = cash_by_bill(con)
+        _tds = tds_by_bill(con)
         con.close()
         bills = [dict(b, _fy=fiscal_year(b["bill_date"])) for b in bills]
         sheet("Bills", ["Bill no", "Client", "Period", "Fiscal year", "Date", "Due", "Amount", "GST %", "Total", "Paid", "Status", "Notes", "Created by", "Issued by", "Heading"],
               bills, ["bill_no", "name", "period_label", "_fy", "bill_date", "due_date", "amount", "gst_percent", "total", "amount_paid", "status", "notes", "created_by", "issued_by", "heading"])
+        _tot = billing_totals(bills, _cash, _tds)
+        _draft = sum(b["total"] for b in bills if (b["status"] or "") == "Draft")
+        sheet("Summary", ["Figure", "Amount"], [
+            {"f": "Billed (bills Sent, Final and pro forma)", "a": _tot["billed"]},
+            {"f": "Cash received", "a": _tot["paid"]},
+            {"f": "TDS deducted by clients", "a": _tot["tds"]},
+            {"f": "Settled / written off", "a": _tot["writeoff"]},
+            {"f": "Outstanding", "a": _tot["outstanding"]},
+            {"f": "Draft bills (not counted above)", "a": _draft},
+        ], ["f", "a"])
         sheet("Payments", ["Bill no", "Client", "Date", "Amount", "TDS", "Mode", "Note", "Recorded by", "Final settlement"],
               pays, ["bill_no", "name", "pay_date", "amount", "tds_amount", "mode", "note", "recorded_by", "final_settlement"])
         sheet("Clients", ["Client", "GSTIN", "Contact", "Phone", "Email", "Office", "Cycle", "Fee", "Active", "Created by"],
