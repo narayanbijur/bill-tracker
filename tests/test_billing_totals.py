@@ -280,7 +280,7 @@ class LiveServerTest(unittest.TestCase):
         for label, key in (("Total billed", "billed"),
                            ("Paid", "paid"),
                            ("Outstanding", "outstanding")):
-            m = re.search(re.escape(label) + r"</span><b[^>]*>&#8377;([\d,]+\.\d{2})</b>",
+            m = re.search(re.escape(label) + r"</span><b[^>]*>(?:<a[^>]*>)?&#8377;([\d,]+\.\d{2})(?:</a>)?</b>",
                           html.decode())
             out[key] = float(m.group(1).replace(",", "")) if m else None
         return out
@@ -383,6 +383,116 @@ class LiveServerTest(unittest.TestCase):
         self.assertTrue(self.money(html, 41200), "outstanding")
         self.assertTrue(self.money(html, 5900), "draft total")
         self.assertIn(b"Draft bills for this client", html)
+
+    def _outstanding_fixture(self, cid):
+        """Bills for the outstanding-view tests. Returns bill numbers.
+
+        Sent unpaid 10000 (total 11800), Part-paid 10000 (cash 5000,
+        TDS 1000, balance 5800), Paid in full 10000, Draft 5000,
+        Settled 10000 (cash 5000), Pro forma Sent 20000 (total 23600),
+        Overdue 10000. Remaining total 53000, cash on outstanding
+        bills 5000."""
+        _, sent_no, _ = self.create_bill(cid, "2026-04", 10000, "Sent")
+        part_id, part_no, _ = self.create_bill(cid, "2026-05", 10000, "Sent")
+        self.record_payment(part_id, 5000, tds=1000)
+        paid_id, paid_no, _ = self.create_bill(cid, "2026-06", 10000, "Sent")
+        self.record_payment(paid_id, 10000, tds=1800)
+        _, draft_no, _ = self.create_bill(cid, "2026-07", 5000, "Draft")
+        settled_id, settled_no, _ = self.create_bill(
+            cid, "2026-08", 10000, "Sent")
+        self.record_payment(settled_id, 5000, final=True)
+        _, pro_no, _ = self.create_bill(cid, "2026-09", 20000, "Sent",
+                                        "Pro forma")
+        _, over_no, _ = self.create_bill(cid, "2026-10", 10000, "Sent")
+        self.set_status(over_no, "Overdue")
+        return {"sent": sent_no, "part": part_no, "paid": paid_no,
+                "draft": draft_no, "settled": settled_no,
+                "proforma": pro_no, "overdue": over_no}
+
+    def test_outstanding_view_admin(self):
+        cid = self.create_client("Outstanding Co")
+        nos = self._outstanding_fixture(cid)
+        _, html = self.request("/outstanding")
+        # Remaining tab is the default: only Sent / Part-paid / Overdue
+        # bills with a balance above zero, no Drafts, no Paid/Settled.
+        for key in ("sent", "part", "proforma", "overdue"):
+            self.assertIn(nos[key].encode(), html, key)
+        for key in ("draft", "paid", "settled"):
+            self.assertNotIn(nos[key].encode(), html, key)
+        self.assertIn(b"Remaining &#8377;53,000.00", html)
+        self.assertIn(b"Paid &#8377;5,000.00", html)
+        self.assertIn(b"Total still due on these bills: &#8377;53,000.00",
+                      html)
+        # Paid tab: only bills with cash received, total is the cash
+        # received on those bills; fully-paid and unpaid bills are out.
+        _, html = self.request("/outstanding?view=paid")
+        self.assertIn(nos["part"].encode(), html)
+        self.assertNotIn(nos["sent"].encode(), html)
+        self.assertNotIn(nos["paid"].encode(), html)
+        self.assertNotIn(nos["proforma"].encode(), html)
+        self.assertIn(b"Total cash received on these bills: &#8377;5,000.00",
+                      html)
+
+    def test_outstanding_view_staff_sees_own_only(self):
+        admin_cid = self.create_client("Admin Out Co")
+        _, admin_no, _ = self.create_bill(admin_cid, "2026-04", 10000,
+                                          "Sent")
+        self.request("/users", {"username": "staff3", "password": "staffpass3",
+                                "confirm": "staffpass3", "role": "staff"})
+        self.login("staff3", "staffpass3")
+        cid = self.create_client("Staff Out Co")
+        _, own_no, _ = self.create_bill(cid, "2026-04", 10000, "Sent")
+        self.create_bill(cid, "2026-05", 5000, "Draft")
+        _, html = self.request("/outstanding")
+        self.assertIn(own_no.encode(), html)
+        self.assertNotIn(admin_no.encode(), html)
+        self.assertIn(b"Remaining &#8377;11,800.00", html)
+        _, html = self.request("/outstanding?view=paid")
+        self.assertIn(b"Paid &#8377;0.00", html)
+        self.assertIn(b"No payments received on outstanding bills yet.",
+                      html)
+
+    def test_bills_page_paid_remaining_tabs(self):
+        cid = self.create_client("Tabs Co")
+        _, sent_no, _ = self.create_bill(cid, "2026-04", 10000, "Sent")
+        _, draft_no, _ = self.create_bill(cid, "2026-05", 5000, "Draft")
+        part_id, part_no, _ = self.create_bill(cid, "2026-06", 10000, "Sent")
+        self.record_payment(part_id, 5000, tds=1000)
+        paid_id, paid_no, _ = self.create_bill(cid, "2026-07", 10000, "Sent")
+        self.record_payment(paid_id, 10000, tds=1800)
+        # Plain Bills page is unchanged: every bill is listed.
+        _, html = self.request("/bills")
+        for no in (sent_no, draft_no, part_no, paid_no):
+            self.assertIn(f">{no}</a>".encode(), html, no)
+        # Remaining tab: Sent + Part-paid only; Draft and fully-paid out.
+        _, html = self.request("/bills?view=remaining")
+        self.assertIn(f">{sent_no}</a>".encode(), html)
+        self.assertIn(f">{part_no}</a>".encode(), html)
+        self.assertNotIn(f">{draft_no}</a>".encode(), html)
+        self.assertNotIn(f">{paid_no}</a>".encode(), html)
+        self.assertIn(b"Remaining &#8377;17,600.00", html)
+        self.assertIn(b"Total still due on these bills: &#8377;17,600.00",
+                      html)
+        # Paid tab: bills with cash received; Draft and unpaid bills out.
+        _, html = self.request("/bills?view=paid")
+        self.assertIn(f">{part_no}</a>".encode(), html)
+        self.assertIn(f">{paid_no}</a>".encode(), html)
+        self.assertNotIn(f">{sent_no}</a>".encode(), html)
+        self.assertNotIn(f">{draft_no}</a>".encode(), html)
+        self.assertIn(b"Paid &#8377;15,000.00", html)
+        self.assertIn(b"Total cash received on these bills: &#8377;15,000.00",
+                      html)
+
+    def test_outstanding_kpi_is_clickable(self):
+        cid = self.create_client("Kpi Co")
+        self.create_bill(cid, "2026-04", 10000, "Sent")
+        _, html = self.request("/dashboard")
+        self.assertIn(b'href="/outstanding"', html)
+        self.request("/users", {"username": "staff4", "password": "staffpass4",
+                                "confirm": "staffpass4", "role": "staff"})
+        self.login("staff4", "staffpass4")
+        _, html = self.request("/dashboard")
+        self.assertIn(b'href="/outstanding"', html)
 
     def test_export_summary_follows_the_rule(self):
         import openpyxl
