@@ -15,15 +15,23 @@ Staff in the second office reach it over the office network, a VPN,
 or a secure tunnel (see README.md). Do NOT expose port 8000
 directly to the public internet without HTTPS in front of it.
 """
+import email
 import hashlib
 import html
+import io
 import os
 import secrets
 import sqlite3
 import re
 import urllib.parse
-from datetime import date
+from datetime import date, timedelta
+from email import policy as email_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None  # upload parsing is disabled until pypdf is installed
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(BASE, "bill_tracker.db")
@@ -174,6 +182,147 @@ def fiscal_year(dstr):
     if m >= 4:
         return f"{y}-{str(y + 1)[-2:]}"
     return f"{y - 1}-{str(y)[-2:]}"
+
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # uploads: one proforma PDF, max 5 MB
+
+
+def _spaced(label):
+    """Regex for a label the PDF extracts letter-spaced, e.g. 'D AT E' for DATE."""
+    return r"\s*".join(re.escape(ch) if ch != " " else r"\s+" for ch in label)
+
+
+_MONTHS = ("January", "February", "March", "April", "May", "June", "July",
+           "August", "September", "October", "November", "December")
+
+
+def _parse_money(s):
+    return float(s.replace(",", "").strip())
+
+
+def _norm_name(s):
+    """Uppercase, letters/digits only, for matching a billed name against clients."""
+    return re.sub(r"[^A-Z0-9]+", " ", (s or "").upper()).strip()
+
+
+def _heading_from_matter(matter):
+    if not matter:
+        return ""
+    low = matter.lower()
+    if "audit" in low:
+        return "Audit fees"
+    if "profession" in low:
+        return "Professional fees"
+    return matter
+
+
+def parse_proforma_pdf(data):
+    """Parse one of the firm's own proforma invoice PDFs.
+
+    Returns a dict of fields (missing values are None) plus a 'warnings' list.
+    Never raises on bad input: an unreadable file returns an empty result
+    with a warning explaining why. Only the fixed proforma format is
+    understood; photos and scans have no text layer and cannot be read.
+    """
+    out = {"invoice_no": None, "bill_date": None, "fy": None, "issuer": None,
+           "billed_block": None, "billed_gstin": None, "matter": None, "sac": None,
+           "amount": None, "gst_percent": None, "total_payable": None, "warnings": []}
+    if PdfReader is None:
+        out["warnings"].append("PDF reading is not available on this server yet.")
+        return out
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        text = "\n".join((p.extract_text() or "") for p in reader.pages)
+    except Exception:
+        out["warnings"].append("This file could not be read as a PDF.")
+        return out
+    if not text.strip():
+        out["warnings"].append("No text could be read from this PDF — it may be a scanned image.")
+        return out
+    m = re.search(_spaced("PROFORMA INVOICE NO.") + r"\s*\n\s*(PI/[A-Z]+/\d{4}-\d{2}/\d+)", text)
+    if m:
+        out["invoice_no"] = m.group(1)
+    m = re.search(_spaced("DATE") + r"\s*\n\s*(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", text)
+    if m:
+        try:
+            out["bill_date"] = date(int(m.group(3)), _MONTHS.index(m.group(2).title()) + 1,
+                                    int(m.group(1))).isoformat()
+        except ValueError:
+            pass
+    m = re.search(_spaced("FINANCIAL YEAR") + r"\s*\n\s*(\d{4}-\d{2})", text)
+    if m:
+        out["fy"] = m.group(1)
+    m = re.search(_spaced("FROM") + r"[ \t]*\n\s*(.+)", text)
+    if m:
+        out["issuer"] = m.group(1).strip()
+    bto = re.search(_spaced("BILLED TO") + r"\s*\n", text)
+    mat = re.search(_spaced("MATTER") + r"[ \t]*\n", text)
+    if bto:
+        end = mat.start() if mat and mat.start() > bto.end() else len(text)
+        region = text[bto.end():end]
+        # The billed party's GSTIN sits inside this region (as "GSTIN:" or
+        # "GSTIN/PAN:"). The issuer's GSTIN is elsewhere (FROM block or
+        # footer), so only look here.
+        gm = re.search(r"GSTIN(?:/PAN)?:\s*([0-9A-Z]{15})", region)
+        if gm:
+            out["billed_gstin"] = gm.group(1)
+            region = region[:gm.start()] + region[gm.end():]
+        region = re.sub(r"State Name:[^\n]*", "", region)
+        out["billed_block"] = " ".join(region.split()) or None
+    m = re.search(_spaced("MATTER") + r"[ \t]*\n\s*(.+)", text)
+    if m:
+        out["matter"] = m.group(1).strip()
+    svc = text.find("DESCRIPTION OF SERVICES")
+    sac_m = re.search(r"(\d{6})\s+([\d,]+\.\d{2})", text[svc:] if svc >= 0 else text)
+    if sac_m:
+        out["sac"] = sac_m.group(1)
+        out["amount"] = _parse_money(sac_m.group(2))
+    m = re.search(r"Subtotal\s+([\d,]+\.\d{2})", text)
+    if m and out["amount"] is None:
+        out["amount"] = _parse_money(m.group(1))
+    has_gst = bool(re.search(r"\b[CS]GST @", text)) or bool(re.search(r"\bIGST @", text))
+    out["gst_percent"] = 18 if has_gst else 0
+    m = re.search(r"Total Payable\s+Rs\.\s+([\d,]+\.\d{2})", text)
+    if m:
+        out["total_payable"] = _parse_money(m.group(1))
+    if out["invoice_no"] is None and out["amount"] is None:
+        out["warnings"].append("This does not look like one of our proforma invoices — no invoice number or amount was found.")
+    return out
+
+
+def add_bill_form_html(clients, firms, vals=None):
+    """The Add Bill form. With vals (parsed from an uploaded PDF) the fields
+    are pre-filled; without vals they are blank, as on the Bills page."""
+    v = vals or {}
+
+    def txt(name, default=""):
+        return esc(v.get(name, default))
+
+    opts = "".join(
+        f"<option value='{r['id']}' data-fee='{r['fee']}'{' selected' if str(v.get('client_id')) == str(r['id']) else ''}>{esc(r['name'])}</option>"
+        for r in clients)
+    if v.get("client_unmatched"):
+        opts = "<option value='' selected>-- select client --</option>" + opts
+    firm_opts = "".join(f"<option>{esc(r['issued_by'])}</option>" for r in firms)
+    kind_opts = "".join(f"<option{' selected' if v.get('bill_kind', 'Final') == k else ''}>{k}</option>"
+                        for k in ("Final", "Pro forma"))
+    status_opts = "".join(f"<option{' selected' if v.get('status', 'Draft') == s else ''}>{s}</option>"
+                          for s in STATUSES)
+    return f"""<form method="post" action="/bills"><p>
+<select name="client_id" id="bill_client" required onchange="var o=this.options[this.selectedIndex];var a=document.getElementById('bill_amount');if(o&&o.dataset.fee&&parseFloat(o.dataset.fee)>0)a.value=o.dataset.fee">{opts}</select>
+<select name="bill_kind">{kind_opts}</select>
+<input name="period_label" placeholder="Period e.g. 2026-10" required value="{txt('period_label')}">
+<input name="heading" placeholder="Heading e.g. Professional fees — Oct 2026" value="{txt('heading')}">
+<input name="bill_date" type="date" required value="{txt('bill_date')}">
+<input name="due_date" type="date" value="{txt('due_date')}">
+<input name="amount" id="bill_amount" type="number" step="0.01" placeholder="Amount (ex-GST)" required value="{txt('amount')}">
+<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="remember_fee"> Save this amount as this client’s usual fee for future bills</label>
+<input name="gst_percent" type="number" step="0.01" value="{txt('gst_percent', '18')}" placeholder="GST %">
+<select name="status">{status_opts}</select>
+<input name="issued_by" list="firms" placeholder="Issued by (firm name)" value="{txt('issued_by')}">
+<datalist id="firms">{firm_opts}</datalist>
+<input name="notes" placeholder="Notes (service, etc.)" value="{txt('notes')}">
+<button>Add bill</button></p></form>"""
 
 
 def firm_code(issued_by):
@@ -635,7 +784,6 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         else:
             firms = con.execute("SELECT DISTINCT issued_by FROM bills WHERE issued_by<>'' AND issued_by IS NOT NULL ORDER BY issued_by").fetchall()
         con.close()
-        opts = "".join(f"<option value='{r['id']}' data-fee='{r['fee']}'>{esc(r['name'])}</option>" for r in clients)
         firm_opts = "".join(f"<option>{esc(r['issued_by'])}</option>" for r in firms)
         firm_filter = qs.get("firm", [""])[0]
         if firm_filter:
@@ -654,22 +802,8 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         if search:
             rows = [r for r in rows if search in r["bill_no"].lower() or search in r["cname"].lower() or search in (r["heading"] or "").lower()]
         filt = "".join(f"<option {'selected' if s == status else ''}>{s}</option>" for s in [""] + STATUSES)
-        body = f"""<form method="post" action="/bills"><p>
-<select name="client_id" id="bill_client" required onchange="var o=this.options[this.selectedIndex];var a=document.getElementById('bill_amount');if(o&&o.dataset.fee&&parseFloat(o.dataset.fee)>0)a.value=o.dataset.fee">{opts}</select>
-<select name="bill_kind"><option>Final</option><option>Pro forma</option></select>
-<input name="period_label" placeholder="Period e.g. 2026-10" required>
-<input name="heading" placeholder="Heading e.g. Professional fees — Oct 2026">
-<input name="bill_date" type="date" required>
-<input name="due_date" type="date">
-<input name="amount" id="bill_amount" type="number" step="0.01" placeholder="Amount (ex-GST)" required>
-<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="remember_fee"> Save this amount as this client’s usual fee for future bills</label>
-<input name="gst_percent" type="number" step="0.01" value="18" placeholder="GST %">
-<select name="status">{''.join(f'<option>{s}</option>' for s in STATUSES)}</select>
-<input name="issued_by" list="firms" placeholder="Issued by (firm name)">
-<datalist id="firms">{firm_opts}</datalist>
-<input name="notes" placeholder="Notes (service, etc.)">
-<button>Add bill</button></p></form>
-<form method="get"><input name="search" placeholder="Search bill no., client or heading" value="{esc(qs.get("search", [""])[0])}">
+        upload_form = """<form method="post" action="/upload-bill" enctype="multipart/form-data"><p><input type="file" name="bill_pdf" accept=".pdf,application/pdf" required> <button>Upload a bill PDF</button> <span class="muted">Upload one of our proforma invoice PDFs and the bill form will be filled in for you to check.</span></p></form>"""
+        body = upload_form + add_bill_form_html(clients, firms) + f"""<form method="get"><input name="search" placeholder="Search bill no., client or heading" value="{esc(qs.get("search", [""])[0])}">
 <select name="status" onchange="this.form.submit()">{filt}</select>
 <select name="firm" onchange="this.form.submit()"><option value="">All firms</option>{firm_opts}</select>
 <select name="fy" onchange="this.form.submit()"><option value="">All fiscal years</option>{fy_opts}</select>
@@ -680,6 +814,115 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <select name="status">{''.join(f'<option>{s}</option>' for s in STATUSES)}</select>
 <button>Update status</button></p></form>"""
         self.send_html(page("Bills", u, body))
+
+    def handle_upload_bill(self, u):
+        """POST /upload-bill: read one proforma invoice PDF and show the
+        Add Bill form pre-filled from it. The file is never stored. Saving
+        still goes through the normal POST /bills, so its duplicate check,
+        numbering and totals logic apply untouched."""
+        if PdfReader is None:
+            return self.send_html(page("Upload a bill PDF", u,
+                "<p class='red'>PDF reading is not available on this server yet — the pypdf library is missing.</p><p><a href='/bills'>Back to Bills</a></p>"), 500)
+        ctype = self.headers.get("Content-Type", "")
+        if not ctype.startswith("multipart/form-data"):
+            return self.send_html(page("Upload a bill PDF", u,
+                "<p class='red'>That upload was not sent as a file. Go back and choose a PDF file.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            length = 0
+        if length > MAX_UPLOAD_BYTES:
+            self.rfile.read(length)
+            return self.send_html(page("Upload a bill PDF", u,
+                "<p class='red'>That file is over 5 MB. Upload a smaller PDF.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
+        raw = self.rfile.read(length)
+        msg = email.message_from_bytes(
+            b"Content-Type: " + ctype.encode() + b"\r\nMIME-Version: 1.0\r\n\r\n" + raw,
+            policy=email_policy.default)
+        filename = None
+        data = None
+        for part in msg.iter_parts():
+            fn = part.get_filename()
+            if fn:
+                filename = fn
+                data = part.get_payload(decode=True)
+                break
+        if not filename or data is None:
+            return self.send_html(page("Upload a bill PDF", u,
+                "<p class='red'>No file was chosen. Go back and choose a proforma invoice PDF.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
+        if len(data) > MAX_UPLOAD_BYTES:
+            return self.send_html(page("Upload a bill PDF", u,
+                "<p class='red'>That file is over 5 MB. Upload a smaller PDF.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
+        if not filename.lower().endswith(".pdf") or data[:5] != b"%PDF-":
+            return self.send_html(page("Upload a bill PDF", u,
+                "<p class='red'>Only PDF files can be uploaded. Photos and scans cannot be read yet.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
+        parsed = parse_proforma_pdf(data)
+        if parsed["invoice_no"] is None and parsed["amount"] is None:
+            return self.send_html(page("Upload a bill PDF", u,
+                "<p class='red'>This does not look like one of our proforma invoices — no invoice number or amount was found. Check the file and try again.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
+        con = db()
+        clients = con.execute("SELECT * FROM clients WHERE active=1 ORDER BY name").fetchall()
+        if u[1] != "admin":
+            firms = con.execute("SELECT DISTINCT issued_by FROM bills WHERE issued_by<>'' AND issued_by IS NOT NULL AND created_by=? ORDER BY issued_by", (u[0],)).fetchall()
+        else:
+            firms = con.execute("SELECT DISTINCT issued_by FROM bills WHERE issued_by<>'' AND issued_by IS NOT NULL ORDER BY issued_by").fetchall()
+        con.close()
+        warnings = list(parsed["warnings"])
+        client_id = None
+        if parsed["billed_gstin"]:
+            for c in clients:
+                if (c["gstin"] or "").strip().upper() == parsed["billed_gstin"]:
+                    client_id = c["id"]
+                    break
+            if client_id is None:
+                warnings.append(f"No client in the tracker has GSTIN {parsed['billed_gstin']} — pick the client below, or add the client first.")
+        if client_id is None and parsed["billed_block"]:
+            norm_block = _norm_name(parsed["billed_block"])
+            best = None
+            for c in clients:
+                n = _norm_name(c["name"])
+                if n and (n in norm_block or norm_block.startswith(n)):
+                    if best is None or len(n) > len(_norm_name(best["name"])):
+                        best = c
+            if best is not None:
+                client_id = best["id"]
+        if client_id is None:
+            warnings.append("The billed client could not be matched to the tracker — pick the client below, or add the client first.")
+        due_date = ""
+        if parsed["bill_date"]:
+            try:
+                due_date = (date.fromisoformat(parsed["bill_date"]) + timedelta(days=30)).isoformat()
+            except ValueError:
+                pass
+        else:
+            warnings.append("Bill date was not found on the invoice — fill it in below.")
+        if not parsed["fy"]:
+            warnings.append("Financial year was not found on the invoice — fill in the period below.")
+        if parsed["amount"] is not None and parsed["total_payable"] is not None:
+            computed = round(parsed["amount"] * (1 + (parsed["gst_percent"] or 0) / 100), 2)
+            if abs(computed - parsed["total_payable"]) > 0.01:
+                warnings.append(f"Total on the invoice (Rs {parsed['total_payable']:,.2f}) does not match amount + GST (Rs {computed:,.2f}) — check the amount and GST % below.")
+        vals = {
+            "client_id": client_id or "",
+            "client_unmatched": client_id is None,
+            "bill_kind": "Pro forma",
+            "period_label": parsed["fy"] or "",
+            "heading": _heading_from_matter(parsed["matter"]),
+            "bill_date": parsed["bill_date"] or "",
+            "due_date": due_date,
+            "amount": ("%.2f" % parsed["amount"]) if parsed["amount"] is not None else "",
+            "gst_percent": parsed["gst_percent"] if parsed["gst_percent"] is not None else 18,
+            "status": "Draft",
+            "issued_by": parsed["issuer"] or "",
+            "notes": ("SAC " + parsed["sac"]) if parsed["sac"] else "",
+        }
+        ref = "<p>Parsed from proforma <b>" + esc(parsed["invoice_no"] or "—") + "</b>"
+        if parsed["issuer"]:
+            ref += " — " + esc(parsed["issuer"])
+        ref += ". Check every field below, then save. The bill number is generated when you save.</p>"
+        warn_html = "".join(f"<p class='red'>{esc(w)}</p>" for w in warnings)
+        body = ref + warn_html + add_bill_form_html(clients, firms, vals) + "<p><a href='/bills'>Back to Bills</a></p>"
+        return self.send_html(page("Add bill from uploaded PDF", u, body))
 
     def not_billed_page(self, u):
         con = db()
@@ -985,6 +1228,12 @@ Staff cannot change their own password — only an admin can, from this page.</p
     def do_POST(self):
         u = self.user()
         path = urllib.parse.urlparse(self.path).path
+        if path == "/upload-bill":
+            # Multipart body: read it here, not with form(), which only
+            # understands url-encoded bodies.
+            if not u:
+                return self.redirect("/login")
+            return self.handle_upload_bill(u)
         f = self.form()
         if path == "/login":
             role = check_pw(f.get("username", ""), f.get("password", ""))
