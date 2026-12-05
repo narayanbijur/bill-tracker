@@ -219,6 +219,40 @@ def billing_totals(bills, cash, tds):
             "writeoff": writeoff, "outstanding": outstanding}
 
 
+def _balance_due(bill, cash, tds):
+    """Balance still due on one bill: total - cash - TDS while the bill
+    is open for payment (Sent, Part-paid, Overdue); zero once the bill
+    is Paid, Settled or Balance billed, so those bills never add to
+    Remaining."""
+    if (bill["status"] or "") not in OPEN_STATUSES:
+        return 0
+    return (bill["total"] or 0) - _cash_received(bill, cash) - tds.get(bill["id"], 0)
+
+
+def _outstanding_bills(bills, cash, tds):
+    """Bills with money still due: sent and open, balance above zero.
+    Drafts never count; Paid, Settled and Balance billed bills
+    contribute zero."""
+    return [b for b in bills if counts_toward_billing(b)
+            and (b["status"] or "") in OPEN_STATUSES
+            and _balance_due(b, cash, tds) > 0]
+
+
+def _paid_remaining_tabs(view, paid_total, remaining_total, url_for):
+    """Two tabs switching between the Paid and Remaining views of a
+    bill list. `url_for` takes a view name and returns its URL. The
+    tab labels carry both totals, so the split is visible on either
+    tab; the active tab is highlighted. When view is "", neither tab
+    is active (the full unfiltered list is shown)."""
+    def tab(name, label, total):
+        cls = "tab active" if view == name else "tab"
+        return (f"<a class='{cls}' href='{esc(url_for(name))}'>"
+                f"{label} &#8377;{total:,.2f}</a>")
+    return ("<div class='tabs'>"
+            f"{tab('remaining', 'Remaining', remaining_total)}"
+            f"{tab('paid', 'Paid', paid_total)}</div>")
+
+
 def check_pw(username, password):
     con = db()
     row = con.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
@@ -527,7 +561,7 @@ button:hover{{transform:translateY(-1px);box-shadow:0 8px 20px rgba(37,99,235,.4
 <p class="muted">Bills, clients and outstanding amounts — in one place.</p><h2>{esc(title)}</h2>{body}</div></div></body></html>"""
     nav = f"""<aside>
 <div class="brand">Narayan Bijur<br><span>Bill Tracker</span></div>
-<a href="/dashboard">Dashboard</a><a href="/clients">Clients</a><a href="/import-clients">Import clients</a><a href="/bills">Bills</a>
+<a href="/dashboard">Dashboard</a><a href="/clients">Clients</a><a href="/import-clients">Import clients</a><a href="/bills">Bills</a><a href="/outstanding">Outstanding</a>
 <a href="/not-billed">Not billed yet</a><a href="/export.csv">Export CSV</a><a href="/export.xlsx">Export Excel</a>
 <a href="/users">Users</a><a href="/activity">Activity — who did what</a>{'<a href="/yoy-payments">Year-on-Year Payments</a><a href="/change-password">Change password</a>' if user[1] == 'admin' else ''}
 <a href="/logout">Logout ({esc(user[0])})</a></aside>"""
@@ -555,6 +589,7 @@ button:hover{{transform:translateY(-1px);box-shadow:0 8px 20px rgba(37,99,235,.4
 .invoice-head h2{{font-size:26px;margin:0}} .invoice-meta{{text-align:right;color:#64748b}}
 .totals{{width:320px;margin-left:auto}} .totals td{{border:0}}
 .chart{{display:flex;align-items:flex-end;gap:10px;height:120px;padding-top:10px}}
+.kpi a{{color:inherit;text-decoration:underline}} .tabs{{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}} .tab{{padding:9px 16px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#334155;text-decoration:none;font-weight:600}} .tab.active{{background:linear-gradient(135deg,#2563eb,#7c3aed);color:#fff;border-color:transparent}}
 .bar{{flex:1;background:linear-gradient(180deg,#60a5fa,#2563eb);border-radius:6px 6px 0 0;min-height:4px}}
 .bar-wrap{{flex:1;text-align:center;font-size:11px;color:#64748b}}
 .warn{{background:#fffbeb;border:1px solid #fde68a;padding:12px;border-radius:10px}} .red{{color:#b91c1c}} .green{{color:#059669}} .purple{{color:#7c3aed}} .muted{{color:#64748b}}
@@ -613,6 +648,8 @@ Password <input type="password" name="password" required></p>
             return self.client_detail_page(u, int(path.rsplit("/", 1)[-1]))
         if path == "/bills":
             return self.bills_page(u, qs)
+        if path == "/outstanding":
+            return self.outstanding_page(u, qs)
         if path == "/not-billed":
             return self.not_billed_page(u)
         if path == "/yoy-payments":
@@ -731,7 +768,7 @@ password your admin gave you, then set your own here.</p>"""))
             con3.close()
             _overdue_rows = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - _cash_received(b, _cash) - _tds.get(b['id'], 0)):,.2f}</td></tr>" for b in _my_overdue)
             self.send_html(page("Dashboard", u, f"""<div class="kpis">
-<div class="kpi"><span>My outstanding</span><b class="red">&#8377;{_my_out:,.2f}</b></div></div>
+<div class="kpi"><span>My outstanding</span><b class="red"><a href="/outstanding">&#8377;{_my_out:,.2f}</a></b></div></div>
 <p class="muted">Your bills only — firm totals are shown to admin only.</p>
 <div class="card"><b>My overdue bills: <span class="red">{len(_my_overdue)}</span></b>
 <table><tr><th>Bill</th><th>Client</th><th>Period</th><th style="text-align:right">Balance due</th></tr>{_overdue_rows if _overdue_rows else '<tr><td colspan="4" class="muted">Nothing overdue.</td></tr>'}</table></div>
@@ -744,7 +781,7 @@ password your admin gave you, then set your own here.</p>"""))
 <div class="kpi"><span>Active clients</span><b>{clients}</b></div>
 <div class="kpi"><span>Total billed</span><b class="purple">&#8377;{billed:,.2f}</b></div>
 <div class="kpi"><span>Paid</span><b class="green">&#8377;{paid:,.2f}</b></div>
-<div class="kpi"><span>Outstanding</span><b class="red">&#8377;{outstanding:,.2f}</b></div></div>
+<div class="kpi"><span>Outstanding</span><b class="red"><a href="/outstanding">&#8377;{outstanding:,.2f}</a></b></div></div>
 <p class="muted">Draft bills (not counted above): &#8377;{draft_total:,.2f} — a bill counts toward billed and outstanding from the day it is Sent, Final or pro forma.</p>
 <div class="card"><b>Overdue bills: <span class="red">{len(overdue)}</span></b> &nbsp;|&nbsp;
 Check <a href="/not-billed">Not billed yet</a> before month-end so no company is missed.</div>
@@ -761,6 +798,54 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <div class="card"><b>Recent bills</b>
 <table><tr><th>Bill</th><th>Client</th><th>Period</th><th style="text-align:right">Total</th><th>Status</th></tr>{tr}</table></div>"""
         self.send_html(page("Dashboard", u, body))
+
+    def outstanding_page(self, u, qs):
+        """Bills with money still due, with Paid / Remaining tabs.
+
+        Admin sees every outstanding bill; staff see only their own.
+        A bill is outstanding while it is Sent, Part-paid or Overdue
+        with a balance above zero (total - cash - TDS). Drafts never
+        count; Paid, Settled and Balance billed bills contribute zero
+        to Remaining, and TDS never counts as money received."""
+        view = qs.get("view", ["remaining"])[0]
+        if view not in ("paid", "remaining"):
+            view = "remaining"
+        con = db()
+        rows = con.execute("""SELECT b.*, c.name AS cname FROM bills b
+            JOIN clients c ON c.id=b.client_id ORDER BY b.due_date, b.id""").fetchall()
+        _cash = cash_by_bill(con)
+        _tds = tds_by_bill(con)
+        con.close()
+        if u[1] != "admin":
+            rows = [r for r in rows if r["created_by"] == u[0]]
+        base = _outstanding_bills(rows, _cash, _tds)
+        paid_total = sum(_cash_received(b, _cash) for b in base)
+        remaining_total = sum(_balance_due(b, _cash, _tds) for b in base)
+        if view == "paid":
+            shown = [b for b in base if _cash_received(b, _cash) > 0]
+            summary = f"Total cash received on these bills: &#8377;{paid_total:,.2f}"
+            empty = "No payments received on outstanding bills yet."
+        else:
+            shown = base
+            summary = f"Total still due on these bills: &#8377;{remaining_total:,.2f}"
+            empty = "Nothing outstanding."
+        tr = "".join(
+            f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td>"
+            f"<td><a href='/clients/{r['client_id']}'>{esc(r['cname'])}</a></td>"
+            f"<td>{esc(r['period_label'])}</td><td>{esc(r['bill_kind'] or 'Final')}</td>"
+            f"{'<td class=\'amt\'>&#8377;' + format(r['total'], ',.2f') + '</td>' if u[1] == 'admin' else ''}"
+            f"<td class='amt'>&#8377;{_cash_received(r, _cash):,.2f}</td>"
+            f"<td class='amt'>&#8377;{_tds.get(r['id'], 0):,.2f}</td>"
+            f"<td class='amt'><b>&#8377;{_balance_due(r, _cash, _tds):,.2f}</b></td>"
+            f"<td>{esc(r['due_date'])}</td><td>{badge(r['status'])}</td></tr>"
+            for r in shown)
+        tabs = _paid_remaining_tabs(
+            view, paid_total, remaining_total,
+            lambda name: f"/outstanding?view={name}")
+        body = f"""{tabs}<p><b>{summary}</b> <span class="muted">({len(shown)} bill(s))</span></p>
+<table><tr><th>Bill no.</th><th>Client</th><th>Period</th><th>Kind</th>{"<th style=\"text-align:right\">Total</th>" if u[1] == "admin" else ""}<th style="text-align:right">Paid</th><th style="text-align:right">TDS</th><th style="text-align:right">Balance due</th><th>Due date</th><th>Status</th></tr>{tr if tr else f'<tr><td colspan="10" class="muted">{empty}</td></tr>'}</table>
+<p class="muted">Draft bills never count here — a bill counts from the day it is Sent, Final or pro forma. TDS deducted by a client reduces the balance due but never counts as money received.</p>"""
+        self.send_html(page("Outstanding", u, body))
 
     def yoy_payments_page(self, u, qs):
         """Admin-only year-on-year payments tracker.
@@ -916,6 +1001,8 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             firms = con.execute("SELECT DISTINCT issued_by FROM bills WHERE issued_by<>'' AND issued_by IS NOT NULL AND created_by=? ORDER BY issued_by", (u[0],)).fetchall()
         else:
             firms = con.execute("SELECT DISTINCT issued_by FROM bills WHERE issued_by<>'' AND issued_by IS NOT NULL ORDER BY issued_by").fetchall()
+        _cash = cash_by_bill(con)
+        _tds = tds_by_bill(con)
         con.close()
         firm_opts = "".join(f"<option>{esc(r['issued_by'])}</option>" for r in firms)
         firm_filter = qs.get("firm", [""])[0]
@@ -927,21 +1014,63 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         fy_filter = qs.get("fy", [""])[0]
         if fy_filter:
             rows = [r for r in rows if fiscal_year(r["bill_date"]) == fy_filter]
-        fy_opts = "".join(f"<option {'selected' if f == fy_filter else ''}>{f}</option>" for f in sorted({fiscal_year(r["bill_date"]) for r in rows if fiscal_year(r["bill_date"])}, reverse=True))
-        tr = "".join(f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td><a href='/clients/{r['client_id']}'>{esc(r['cname'])}</a></td>"
-                     f"<td>{esc(r['bill_kind'] or 'Final')}</td><td>{esc(r['heading'] or '')}</td><td>{esc(r['period_label'])}</td><td>{fiscal_year(r['bill_date'])}</td><td>{esc(r['bill_date'])}</td>"
-                     f"{'<td class=\'amt\'>&#8377;' + format(r['total'], ',.2f') + '</td>' if u[1] == 'admin' else ''}<td>{badge(r['status'])}</td><td>{esc(r['created_by'])}</td><td>{esc(r['issued_by'] or '')}</td>{'<td>' + fmt_ts(r['created_at']) + '</td>' if u[1] == 'admin' else ''}<td><a href='/edit-bill/{r['id']}'>Edit</a></td></tr>" for r in rows)
         search = qs.get("search", [""])[0].lower()
         if search:
             rows = [r for r in rows if search in r["bill_no"].lower() or search in r["cname"].lower() or search in (r["heading"] or "").lower()]
+        fy_opts = "".join(f"<option {'selected' if f == fy_filter else ''}>{f}</option>" for f in sorted({fiscal_year(r["bill_date"]) for r in rows if fiscal_year(r["bill_date"])}, reverse=True))
+        # Paid / Remaining tabs: same bills as listed above, Drafts
+        # never counted. The Paid tab lists bills with cash received;
+        # the Remaining tab lists bills with a balance still due.
+        view = qs.get("view", [""])[0]
+        if view not in ("paid", "remaining"):
+            view = ""
+        _counted = [r for r in rows if counts_toward_billing(r)]
+        _paid_total = sum(_cash_received(r, _cash) for r in _counted)
+        _remaining_total = sum(_balance_due(r, _cash, _tds) for r in _counted)
+        if view == "paid":
+            rows = [r for r in _counted if _cash_received(r, _cash) > 0]
+        elif view == "remaining":
+            rows = [r for r in _counted if _balance_due(r, _cash, _tds) > 0]
+
+        def _amt_cells(r):
+            if not view:
+                return ""
+            return (f"<td class='amt'>&#8377;{_cash_received(r, _cash):,.2f}</td>"
+                    f"<td class='amt'>&#8377;{_tds.get(r['id'], 0):,.2f}</td>"
+                    f"<td class='amt'>&#8377;{_balance_due(r, _cash, _tds):,.2f}</td>")
+
+        tr = "".join(f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td><a href='/clients/{r['client_id']}'>{esc(r['cname'])}</a></td>"
+                     f"<td>{esc(r['bill_kind'] or 'Final')}</td><td>{esc(r['heading'] or '')}</td><td>{esc(r['period_label'])}</td><td>{fiscal_year(r['bill_date'])}</td><td>{esc(r['bill_date'])}</td>"
+                     f"{'<td class=\'amt\'>&#8377;' + format(r['total'], ',.2f') + '</td>' if u[1] == 'admin' else ''}{_amt_cells(r)}<td>{badge(r['status'])}</td><td>{esc(r['created_by'])}</td><td>{esc(r['issued_by'] or '')}</td>{'<td>' + fmt_ts(r['created_at']) + '</td>' if u[1] == 'admin' else ''}<td><a href='/edit-bill/{r['id']}'>Edit</a></td></tr>" for r in rows)
         filt = "".join(f"<option {'selected' if s == status else ''}>{s}</option>" for s in [""] + STATUSES)
+
+        def _bill_tab_url(name):
+            params = {}
+            for k in ("search", "status", "firm", "fy", "kind"):
+                v = qs.get(k, [""])[0]
+                if v:
+                    params[k] = v
+            params["view"] = name
+            return "/bills?" + urllib.parse.urlencode(params)
+
+        tabs_html = _paid_remaining_tabs(view, _paid_total, _remaining_total, _bill_tab_url)
+        if view == "paid":
+            summary_html = (f"<p><b>Total cash received on these bills: &#8377;{_paid_total:,.2f}</b> "
+                            f"<span class='muted'>({len(rows)} bill(s))</span></p>")
+        elif view == "remaining":
+            summary_html = (f"<p><b>Total still due on these bills: &#8377;{_remaining_total:,.2f}</b> "
+                            f"<span class='muted'>({len(rows)} bill(s))</span></p>")
+        else:
+            summary_html = ""
         upload_form = """<form method="post" action="/upload-bill" enctype="multipart/form-data"><p><input type="file" name="bill_pdf" accept=".pdf,application/pdf" required> <button>Upload a bill PDF</button> <span class="muted">Upload one of our proforma invoice PDFs and the bill form will be filled in for you to check.</span></p></form>"""
         body = upload_form + add_bill_form_html(clients, firms) + f"""<form method="get"><input name="search" placeholder="Search bill no., client or heading" value="{esc(qs.get("search", [""])[0])}">
 <select name="status" onchange="this.form.submit()">{filt}</select>
 <select name="firm" onchange="this.form.submit()"><option value="">All firms</option>{firm_opts}</select>
 <select name="fy" onchange="this.form.submit()"><option value="">All fiscal years</option>{fy_opts}</select>
 <select name="kind" onchange="this.form.submit()"><option value="">All kinds</option><option {'selected' if qs.get("kind", [""])[0] == 'Final' else ''}>Final</option><option {'selected' if qs.get("kind", [""])[0] == 'Pro forma' else ''}>Pro forma</option></select> <button>Search</button></form>
-<table><tr><th>Bill no.</th><th>Client</th><th>Kind</th><th>Heading</th><th>Period</th><th>Fiscal year</th><th>Date</th>{"<th style=\"text-align:right\">Total</th>" if u[1] == "admin" else ""}<th>Status</th><th>Created by</th><th>Issued by</th>{"<th>Put in</th>" if u[1] == "admin" else ""}<th></th></tr>{tr}</table>
+{tabs_html}
+{summary_html}
+<table><tr><th>Bill no.</th><th>Client</th><th>Kind</th><th>Heading</th><th>Period</th><th>Fiscal year</th><th>Date</th>{"<th style=\"text-align:right\">Total</th>" if u[1] == "admin" else ""}{"<th style='text-align:right'>Paid</th><th style='text-align:right'>TDS</th><th style='text-align:right'>Balance due</th>" if view else ""}<th>Status</th><th>Created by</th><th>Issued by</th>{"<th>Put in</th>" if u[1] == "admin" else ""}<th></th></tr>{tr}</table>
 <p>To change a bill's status, use the form below: bill number + new status.</p>
 <form method="post" action="/bill-status"><p><input name="bill_no" placeholder="Bill no. e.g. BILL-2026-0001" required>
 <select name="status">{''.join(f'<option>{s}</option>' for s in STATUSES)}</select>
