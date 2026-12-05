@@ -205,6 +205,56 @@ def _norm_name(s):
     return re.sub(r"[^A-Z0-9]+", " ", (s or "").upper()).strip()
 
 
+# First word of an address line (as a whole word, not a prefix) — a line
+# starting with one of these is the start of the address, not the company
+# name. A line with a digit in it is also an address line.
+_ADDR_WORDS = ("PLOT", "SHOP", "OFFICE", "FLAT", "ROOM", "FLOOR", "BUILDING",
+               "WAREHOUSE", "GODOWN", "GALA", "UNIT", "NEAR", "OPP", "SECTOR",
+               "ROAD", "STREET", "MARG", "NAGAR", "ESTATE", "COMPLEX", "TOWER",
+               "PREMISES", "WING", "SURVEY", "GAT", "CTS")
+
+
+def _billed_name(region):
+    """The company name from the billed-to block: the lines before the
+    address starts. The name can wrap over two lines (e.g. 'AEY PEE
+    ROADWAYS PRIVATE' / 'LIMITED'), so keep taking lines until one looks
+    like an address line. Returns None when nothing looks like a name."""
+    parts = []
+    for ln in (region or "").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        if re.search(r"\d", ln):
+            break
+        if ln.upper().split()[0] in _ADDR_WORDS:
+            break
+        parts.append(ln)
+    name = " ".join(parts).strip(" ,")
+    return name or None
+
+
+def find_client(con, gstin, name_block):
+    """Match a billed party to an existing client: GSTIN first, then name.
+    Same rule as the client import (one client per GSTIN, one per name).
+    Returns the client row or None."""
+    clients = con.execute("SELECT * FROM clients WHERE active=1 ORDER BY name").fetchall()
+    if gstin:
+        g = (gstin or "").strip().upper()
+        for c in clients:
+            if (c["gstin"] or "").strip().upper() == g:
+                return c
+    if name_block:
+        norm_block = _norm_name(name_block)
+        best = None
+        for c in clients:
+            n = _norm_name(c["name"])
+            if n and (n in norm_block or norm_block.startswith(n)):
+                if best is None or len(n) > len(_norm_name(best["name"])):
+                    best = c
+        return best
+    return None
+
+
 def _heading_from_matter(matter):
     if not matter:
         return ""
@@ -225,7 +275,7 @@ def parse_proforma_pdf(data):
     understood; photos and scans have no text layer and cannot be read.
     """
     out = {"invoice_no": None, "bill_date": None, "fy": None, "issuer": None,
-           "billed_block": None, "billed_gstin": None, "matter": None, "sac": None,
+           "billed_block": None, "billed_name": None, "billed_gstin": None, "matter": None, "sac": None,
            "amount": None, "gst_percent": None, "total_payable": None, "warnings": []}
     if PdfReader is None:
         out["warnings"].append("PDF reading is not available on this server yet.")
@@ -260,6 +310,7 @@ def parse_proforma_pdf(data):
     if bto:
         end = mat.start() if mat and mat.start() > bto.end() else len(text)
         region = text[bto.end():end]
+        out["billed_name"] = _billed_name(region)
         # The billed party's GSTIN sits inside this region (as "GSTIN:" or
         # "GSTIN/PAN:"). The issuer's GSTIN is elsewhere (FROM block or
         # footer), so only look here.
@@ -301,7 +352,20 @@ def add_bill_form_html(clients, firms, vals=None):
     opts = "".join(
         f"<option value='{r['id']}' data-fee='{r['fee']}'{' selected' if str(v.get('client_id')) == str(r['id']) else ''}>{esc(r['name'])}</option>"
         for r in clients)
-    if v.get("client_unmatched"):
+    new_client_inputs = ""
+    if v.get("new_client_name"):
+        # The billed company is not in the tracker yet: offer to add it
+        # automatically when this bill is saved. Staff can still pick an
+        # existing client from the dropdown instead, and can correct the
+        # name here before saving.
+        _nc_label = "New client — " + v["new_client_name"]
+        if v.get("new_client_gstin"):
+            _nc_label += " (" + v["new_client_gstin"] + ")"
+        opts = f"<option value='__new__' selected>{esc(_nc_label)}</option>" + opts
+        new_client_inputs = (f"""<label style="display:block">New client name (will be added when you save this bill): """
+                             f"""<input name="new_client_name" value="{esc(v['new_client_name'])}"></label>"""
+                             f"""<input type="hidden" name="new_client_gstin" value="{esc(v.get('new_client_gstin', ''))}">""")
+    elif v.get("client_unmatched"):
         opts = "<option value='' selected>-- select client --</option>" + opts
     firm_opts = "".join(f"<option>{esc(r['issued_by'])}</option>" for r in firms)
     kind_opts = "".join(f"<option{' selected' if v.get('bill_kind', 'Final') == k else ''}>{k}</option>"
@@ -310,6 +374,7 @@ def add_bill_form_html(clients, firms, vals=None):
                           for s in STATUSES)
     return f"""<form method="post" action="/bills"><p>
 <select name="client_id" id="bill_client" required onchange="var o=this.options[this.selectedIndex];var a=document.getElementById('bill_amount');if(o&&o.dataset.fee&&parseFloat(o.dataset.fee)>0)a.value=o.dataset.fee">{opts}</select>
+{new_client_inputs}
 <select name="bill_kind">{kind_opts}</select>
 <input name="period_label" placeholder="Period e.g. 2026-10" required value="{txt('period_label')}">
 <input name="heading" placeholder="Heading e.g. Professional fees — Oct 2026" value="{txt('heading')}">
@@ -866,28 +931,26 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             firms = con.execute("SELECT DISTINCT issued_by FROM bills WHERE issued_by<>'' AND issued_by IS NOT NULL AND created_by=? ORDER BY issued_by", (u[0],)).fetchall()
         else:
             firms = con.execute("SELECT DISTINCT issued_by FROM bills WHERE issued_by<>'' AND issued_by IS NOT NULL ORDER BY issued_by").fetchall()
-        con.close()
         warnings = list(parsed["warnings"])
-        client_id = None
-        if parsed["billed_gstin"]:
-            for c in clients:
-                if (c["gstin"] or "").strip().upper() == parsed["billed_gstin"]:
-                    client_id = c["id"]
-                    break
-            if client_id is None:
-                warnings.append(f"No client in the tracker has GSTIN {parsed['billed_gstin']} — pick the client below, or add the client first.")
-        if client_id is None and parsed["billed_block"]:
-            norm_block = _norm_name(parsed["billed_block"])
-            best = None
-            for c in clients:
-                n = _norm_name(c["name"])
-                if n and (n in norm_block or norm_block.startswith(n)):
-                    if best is None or len(n) > len(_norm_name(best["name"])):
-                        best = c
-            if best is not None:
-                client_id = best["id"]
+        matched = find_client(con, parsed["billed_gstin"], parsed["billed_block"])
+        client_id = matched["id"] if matched else None
+        new_client_note = ""
+        new_client_name = ""
+        new_client_gstin = ""
         if client_id is None:
-            warnings.append("The billed client could not be matched to the tracker — pick the client below, or add the client first.")
+            if parsed["billed_name"]:
+                # Not in the tracker yet: offer to add the company
+                # automatically when the bill is saved (below, in POST /bills).
+                new_client_name = parsed["billed_name"]
+                new_client_gstin = parsed["billed_gstin"] or ""
+                _nc_desc = new_client_name + (" (" + new_client_gstin + ")" if new_client_gstin else " (no GSTIN)")
+                new_client_note = (f"<p><b>New client — {esc(_nc_desc)}</b> is not in the tracker yet. "
+                                   "It will be added automatically when you save this bill. "
+                                   "Pick an existing client from the dropdown instead if this is the wrong company, "
+                                   "or correct the name below.</p>")
+            else:
+                warnings.append("The billed client could not be matched to the tracker — pick the client below, or add the client first.")
+        con.close()
         due_date = ""
         if parsed["bill_date"]:
             try:
@@ -904,7 +967,9 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
                 warnings.append(f"Total on the invoice (Rs {parsed['total_payable']:,.2f}) does not match amount + GST (Rs {computed:,.2f}) — check the amount and GST % below.")
         vals = {
             "client_id": client_id or "",
-            "client_unmatched": client_id is None,
+            "client_unmatched": client_id is None and not new_client_name,
+            "new_client_name": new_client_name,
+            "new_client_gstin": new_client_gstin,
             "bill_kind": "Pro forma",
             "period_label": parsed["fy"] or "",
             "heading": _heading_from_matter(parsed["matter"]),
@@ -921,7 +986,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             ref += " — " + esc(parsed["issuer"])
         ref += ". Check every field below, then save. The bill number is generated when you save.</p>"
         warn_html = "".join(f"<p class='red'>{esc(w)}</p>" for w in warnings)
-        body = ref + warn_html + add_bill_form_html(clients, firms, vals) + "<p><a href='/bills'>Back to Bills</a></p>"
+        body = ref + new_client_note + warn_html + add_bill_form_html(clients, firms, vals) + "<p><a href='/bills'>Back to Bills</a></p>"
         return self.send_html(page("Add bill from uploaded PDF", u, body))
 
     def not_billed_page(self, u):
@@ -1459,6 +1524,29 @@ Staff cannot change their own password — only an admin can, from this page.</p
                      float(f.get("fee") or 0), u[0], now_ist().strftime("%Y-%m-%d %H:%M")))
                 log_action(con, u[0], "Added client", f["name"])
             elif path == "/bills":
+                if f.get("client_id") == "__new__":
+                    # The uploaded bill's company is not in the tracker yet:
+                    # add it now that the bill is being saved — never on
+                    # upload alone. Re-check the match first, in case the
+                    # client was added between the upload and this save.
+                    _nc_name = (f.get("new_client_name") or "").strip()
+                    _nc_gstin = (f.get("new_client_gstin") or "").strip().upper()
+                    if not _nc_name:
+                        con.close()
+                        return self.send_html(page("Add bill", u, "<p class='red'>The new client name is missing — upload the bill again, or pick an existing client.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
+                    _existing = find_client(con, _nc_gstin or None, _nc_name)
+                    if _existing is not None:
+                        f["client_id"] = str(_existing["id"])
+                    else:
+                        con.execute("""INSERT INTO clients (name, gstin, contact, phone, email, office, cycle, fee, created_by, created_at)
+                            VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                            (_nc_name, _nc_gstin, "", "", "", "", "Monthly", 0, u[0], now_ist().strftime("%Y-%m-%d %H:%M")))
+                        _created = find_client(con, _nc_gstin or None, _nc_name)
+                        if _created is None:
+                            con.close()
+                            return self.send_html(page("Add bill", u, "<p class='red'>The new client could not be added — try again.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
+                        f["client_id"] = str(_created["id"])
+                        log_action(con, u[0], "Added client", _nc_name + " (from uploaded bill)")
                 _dup = con.execute("""SELECT bill_no FROM bills WHERE client_id=? AND period_label=? AND bill_kind=? AND COALESCE(heading,'')=?
                     """, (int(f["client_id"]), f["period_label"], f.get("bill_kind", "Final"), f.get("heading", ""))).fetchone()
                 if _dup:
