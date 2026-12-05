@@ -442,9 +442,20 @@ password your admin gave you, then set your own here.</p>"""))
             sc = _C(b["status"] for b in bills)
             str_ = "".join(f"<tr><td>{esc(k)}</td><td>{v}</td></tr>" for k, v in sorted(sc.items()))
             str_recent = "".join(f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td>{esc(r['cname'])}</td><td>{esc(r['period_label'])}</td><td>{badge(r['status'])}</td></tr>" for r in recent)
-            self.send_html(page("Dashboard", u, f"""<div class="card"><b>Bills by status</b>
-<table><tr><th>Status</th><th>Count</th></tr>{str_}</table>
-<p class="muted">Staff view: bill status only — totals and amounts are shown to admin only.</p></div>
+            _mine = [b for b in bills if (b["bill_kind"] or "Final") != "Pro forma"]
+            _my_out = sum(b["total"] - (b["amount_paid"] or 0) for b in _mine if b["status"] not in ("Paid", "Settled", "Balance billed"))
+            con3 = db()
+            _my_overdue = con3.execute("""SELECT b.*, c.name AS cname FROM bills b
+                JOIN clients c ON c.id=b.client_id WHERE b.status='Overdue' AND b.created_by=? ORDER BY b.due_date""", (u[0],)).fetchall()
+            con3.close()
+            _overdue_rows = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - (b['amount_paid'] or 0)):,.2f}</td></tr>" for b in _my_overdue)
+            self.send_html(page("Dashboard", u, f"""<div class="kpis">
+<div class="kpi"><span>My outstanding</span><b class="red">&#8377;{_my_out:,.2f}</b></div></div>
+<p class="muted">Your bills only — firm totals are shown to admin only.</p>
+<div class="card"><b>My overdue bills: <span class="red">{len(_my_overdue)}</span></b>
+<table><tr><th>Bill</th><th>Client</th><th>Period</th><th style="text-align:right">Balance due</th></tr>{_overdue_rows if _overdue_rows else '<tr><td colspan="4" class="muted">Nothing overdue.</td></tr>'}</table></div>
+<div class="card"><b>Bills by status</b>
+<table><tr><th>Status</th><th>Count</th></tr>{str_}</table></div>
 <div class="card"><b>Recent bills</b>
 <table><tr><th>Bill</th><th>Client</th><th>Period</th><th>Status</th></tr>{str_recent}</table></div>"""))
             return
