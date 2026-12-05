@@ -1124,9 +1124,11 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
                      f"<td>{esc(b['issued_by'] or '')}</td><td>{fmt_ts(b['created_at'])}</td></tr>" for b in bills)
         scope = "Your bills for this client only." if u[1] != "admin" else "All bills for this client."
         edit = f"<a href='/edit-client/{cid}'>Edit client</a>" if u[1] == "admin" or c["created_by"] == u[0] else ""
+        delete = ("<form method=\"post\" action=\"/delete-client\" onsubmit=\"return confirm('Delete this client? This cannot be undone.');\">"
+                  f"<input type=\"hidden\" name=\"client_id\" value=\"{cid}\"><button>Delete client</button></form>") if u[1] == "admin" or c["created_by"] == u[0] else ""
         body = f"""<div class="card"><h2>{esc(c['name'])}</h2>
 <p>{esc(c['gstin'])}<br>{esc(c['contact'])} {esc(c['phone'])} {esc(c['email'])}<br>Office: {esc(c['office'])} | Cycle: {esc(c['cycle'])} | Usual fee: &#8377;{c['fee']:,.2f}</p>
-<p>{edit}</p></div>
+<p>{edit}</p>{delete}</div>
 <div class="card"><b>Bills for this client</b> <span class="muted">{scope}</span>
 <table><tr><th>Bill</th><th>Heading</th><th>Period</th><th>Fiscal year</th><th>Date</th><th style="text-align:right">Total</th><th style="text-align:right">Paid</th><th>Status</th><th>Issued by</th><th>Put in</th></tr>{tr}</table>
 <table class="totals"><tr><td><b>Total for this client</b></td><td class="amt"><b>&#8377;{billed:,.2f}</b></td></tr>
@@ -1435,6 +1437,22 @@ Staff cannot change their own password — only an admin can, from this page.</p
                 log_action(con, u[0], "Deleted bill", _bn["bill_no"] if _bn else str(f["bill_id"]))
                 con.commit(); con.close()
                 return self.redirect("/bills")
+            if path == "/delete-client":
+                _c = con.execute("SELECT * FROM clients WHERE id=?", (int(f["client_id"]),)).fetchone()
+                if not _c:
+                    con.close()
+                    return self.send_html(page("Client not found", u, "<p>No such client.</p>"), 404)
+                if u[1] != "admin" and _c["created_by"] != u[0]:
+                    con.close()
+                    return self.send_html(page("Delete client", u, "<p>You can only delete clients you put in.</p>"), 403)
+                _nb = con.execute("SELECT COUNT(*) c FROM bills WHERE client_id=?", (int(f["client_id"]),)).fetchone()["c"]
+                if _nb:
+                    con.close()
+                    return self.send_html(page("Delete client", u, f"<p><b>{esc(_c['name'])}</b> has {_nb} bill(s) — move or delete those bills first.</p><p><a href='/clients/{f['client_id']}'>Back to client</a></p>"), 400)
+                con.execute("DELETE FROM clients WHERE id=?", (int(f["client_id"]),))
+                log_action(con, u[0], "Deleted client", _c["name"])
+                con.commit(); con.close()
+                return self.redirect("/clients")
             if path == "/reassign" and u[1] == "admin":
                 _from, _to = f["from_user"], f["to_user"]
                 if _from == _to:
