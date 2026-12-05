@@ -1,2 +1,3 @@
 psycopg2-binary
 openpyxl
+pypdf==7.1.1
