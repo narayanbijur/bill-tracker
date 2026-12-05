@@ -370,7 +370,7 @@ def add_bill_form_html(clients, firms, vals=None):
     firm_opts = "".join(f"<option>{esc(r['issued_by'])}</option>" for r in firms)
     kind_opts = "".join(f"<option{' selected' if v.get('bill_kind', 'Final') == k else ''}>{k}</option>"
                         for k in ("Final", "Pro forma"))
-    status_opts = "".join(f"<option{' selected' if v.get('status', 'Draft') == s else ''}>{s}</option>"
+    status_opts = "".join(f"<option{' selected' if v.get('status', 'Sent') == s else ''}>{s}</option>"
                           for s in STATUSES)
     return f"""<form method="post" action="/bills"><p>
 <select name="client_id" id="bill_client" required onchange="var o=this.options[this.selectedIndex];var a=document.getElementById('bill_amount');if(o&&o.dataset.fee&&parseFloat(o.dataset.fee)>0)a.value=o.dataset.fee">{opts}</select>
@@ -977,7 +977,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             "due_date": due_date,
             "amount": ("%.2f" % parsed["amount"]) if parsed["amount"] is not None else "",
             "gst_percent": parsed["gst_percent"] if parsed["gst_percent"] is not None else 18,
-            "status": "Draft",
+            "status": "Sent",
             "issued_by": parsed["issuer"] or "",
             "notes": ("SAC " + parsed["sac"]) if parsed["sac"] else "",
         }
@@ -1486,7 +1486,7 @@ Staff cannot change their own password — only an admin can, from this page.</p
                 con.execute("""UPDATE bills SET period_label=?, bill_date=?, due_date=?, amount=?, gst_percent=?,
                     total=?, status=?, notes=?, issued_by=?, bill_kind=?, heading=? WHERE id=?""",
                     (f["period_label"], f["bill_date"], f.get("due_date") or None, amt, gst,
-                     round(amt * (1 + gst / 100), 2), f.get("status", "Draft"), f.get("notes", ""),
+                     round(amt * (1 + gst / 100), 2), f.get("status", "Sent"), f.get("notes", ""),
                      f.get("issued_by", ""), f.get("bill_kind", "Final"), f.get("heading", ""), int(f["id"])))
                 if u[1] == "admin" and f.get("created_by"):
                     con.execute("UPDATE bills SET created_by=? WHERE id=?", (f["created_by"], int(f["id"])))
@@ -1576,7 +1576,7 @@ Staff cannot change their own password — only an admin can, from this page.</p
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (next_bill_no(con, f.get("bill_kind", "Final"), f.get("issued_by", "")), int(f["client_id"]), f["period_label"], f["bill_date"],
                      f.get("due_date") or None, amt, gst, round(amt * (1 + gst / 100), 2),
-                     f.get("status", "Draft"), f.get("notes", ""), u[0], f.get("issued_by", ""),
+                     f.get("status", "Sent"), f.get("notes", ""), u[0], f.get("issued_by", ""),
                      now_ist().strftime("%Y-%m-%d %H:%M"), f.get("bill_kind", "Final"), f.get("heading", "")))
                 if f.get("remember_fee"):
                     con.execute("UPDATE clients SET fee=? WHERE id=?", (amt, int(f["client_id"])))
