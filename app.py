@@ -574,7 +574,7 @@ button:hover{{background:#16304d}} :focus-visible{{outline:2px solid #1e3a5f;out
 .brand{{font-size:20px;font-weight:600;margin:0 0 24px;padding:0 12px;line-height:1.2}} .brand span{{font-size:13px;font-weight:400;color:#b3a893}} aside a{{display:flex;align-items:center;height:36px;color:#cfc6b8;text-decoration:none;padding:0 12px;border-radius:8px;margin:2px 0}}
 aside a:hover{{background:#2e2822;color:#f5efe4}} main{{flex:1;padding:24px 32px;max-width:1280px}}
 h1{{font-size:24px;font-weight:500;margin:0 0 16px}} h1::after{{content:"";display:block;width:32px;height:2px;background:#1e3a5f;margin-top:12px}} .kpis{{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:16px}}
-.kpi{{background:#fdfbf7;border:1px solid rgba(31,27,22,.1);border-radius:16px;padding:20px 24px}} .kpi b{{font-family:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:28px;font-weight:500;display:block;margin-top:8px;font-variant-numeric:tabular-nums}} .kpi b.acc{{color:#1e3a5f}}
+.kpi{{background:#fdfbf7;border:1px solid rgba(31,27,22,.1);border-radius:16px;padding:20px 24px}} .kpi b{{font-family:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:28px;font-weight:500;display:block;margin-top:8px;font-variant-numeric:tabular-nums}} .kpi b.acc{{color:#1e3a5f}} .kpi b.purple{{color:#7c3aed}} .kpi b.green{{color:#059669}} .kpi b.red{{color:#dc2626}}
 .kpi span{{color:#7b7266;font-size:13px}} .card{{background:#fdfbf7;border:1px solid rgba(31,27,22,.1);border-radius:16px;padding:24px;margin-bottom:16px;box-shadow:0 1px 2px rgba(31,27,22,.04)}}
 table{{border-collapse:collapse;width:100%;font-size:14px}} th{{text-align:left;color:#7b7266;font-size:12px;font-weight:500;padding:12px 8px;border-bottom:1px solid rgba(31,27,22,.1)}}
 td{{padding:12px 8px;border-bottom:1px solid #f0ebe0}} tr:hover td{{background:#f5f1e8}} .amt{{text-align:right;font-family:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}}
@@ -770,7 +770,7 @@ password your admin gave you, then set your own here.</p>"""))
             con3.close()
             _overdue_rows = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - _cash_received(b, _cash) - _tds.get(b['id'], 0)):,.2f}</td></tr>" for b in _my_overdue)
             self.send_html(page("Dashboard", u, f"""<div class="kpis">
-<div class="kpi"><span>My outstanding</span><b class="acc"><a href="/outstanding">&#8377;{_my_out:,.2f}</a></b></div></div>
+<div class="kpi"><span>My outstanding</span><b class="red"><a href="/outstanding">&#8377;{_my_out:,.2f}</a></b></div></div>
 <p class="muted">Your bills only — firm totals are shown to admin only.</p>
 <div class="card"><b>My overdue bills: <span class="red">{len(_my_overdue)}</span></b>
 <table><tr><th>Bill</th><th>Client</th><th>Period</th><th style="text-align:right">Balance due</th></tr>{_overdue_rows if _overdue_rows else '<tr><td colspan="4" class="muted">Nothing overdue.</td></tr>'}</table></div>
@@ -781,9 +781,9 @@ password your admin gave you, then set your own here.</p>"""))
             return
         body = f"""<div class="kpis">
 <div class="kpi"><span>Active clients</span><b>{clients}</b></div>
-<div class="kpi"><span>Total billed</span><b>&#8377;{billed:,.2f}</b></div>
-<div class="kpi"><span>Paid</span><b>&#8377;{paid:,.2f}</b></div>
-<div class="kpi"><span>Outstanding</span><b class="acc"><a href="/outstanding">&#8377;{outstanding:,.2f}</a></b></div></div>
+<div class="kpi"><span>Total billed</span><b class="purple">&#8377;{billed:,.2f}</b></div>
+<div class="kpi"><span>Paid</span><b class="green">&#8377;{paid:,.2f}</b></div>
+<div class="kpi"><span>Outstanding</span><b class="red"><a href="/outstanding">&#8377;{outstanding:,.2f}</a></b></div></div>
 <p class="muted">Draft bills (not counted above): &#8377;{draft_total:,.2f} — a bill counts toward billed and outstanding from the day it is Sent, Final or pro forma.</p>
 <div class="card"><b>Overdue bills: <span class="red">{len(overdue)}</span></b> &nbsp;|&nbsp;
 Check <a href="/not-billed">Not billed yet</a> before month-end so no company is missed.</div>
