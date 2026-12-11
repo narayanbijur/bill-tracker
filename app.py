@@ -549,14 +549,15 @@ def page(title, user, body):
     if not user:
         return f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)} - Narayan Bijur Bill Tracker</title><style>
-body{{font-family:Inter,system-ui,-apple-system,Segoe UI,Arial,sans-serif;background:#f1f4f9;color:#1f2937;margin:0}}
-.wrap{{max-width:460px;margin:80px auto;padding:0 16px}}
-.card{{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px;box-shadow:0 4px 18px rgba(15,40,80,.08)}}
-h1{{background:linear-gradient(135deg,#1d4ed8,#7c3aed);-webkit-background-clip:text;background-clip:text;color:transparent;font-size:26px;margin:0 0 4px}} h2{{font-size:18px;margin:0 0 16px;color:#334155}}
-input{{width:100%;padding:10px;margin:6px 0;border:1px solid #cbd5e1;border-radius:8px;box-sizing:border-box}}
-button{{background:#1a7ae6;color:#fff;border:0;padding:11px 18px;border-radius:8px;cursor:pointer;font-weight:600;width:100%}}
-button:hover{{transform:translateY(-1px);box-shadow:0 8px 20px rgba(37,99,235,.4)}} .red{{color:#b00020}} .muted{{color:#64748b;font-size:14px}}
+<title>{esc(title)} - Narayan Bijur Bill Tracker</title><link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet"><style>
+body{{font-family:Inter,system-ui,-apple-system,Segoe UI,Arial,sans-serif;background:#f7f4ee;color:#1f1b16;margin:0}}
+.wrap{{max-width:460px;margin:64px auto;padding:0 16px}}
+.card{{background:#fdfbf7;border:1px solid rgba(31,27,22,.1);border-radius:16px;padding:32px;box-shadow:0 1px 2px rgba(31,27,22,.05)}}
+h1{{color:#1f1b16;font-size:26px;font-weight:500;margin:0 0 4px}} h1::after{{content:"";display:block;width:32px;height:2px;background:#1e3a5f;margin-top:12px}} h2{{font-size:18px;font-weight:500;margin:0 0 16px;color:#5e554a}}
+input{{width:100%;padding:10px 12px;margin:8px 0;border:1px solid rgba(31,27,22,.16);border-radius:8px;box-sizing:border-box;background:#fff;color:#1f1b16}}
+input:focus{{outline:none;border-color:#1e3a5f;box-shadow:0 0 0 3px rgba(30,58,95,.15)}}
+button{{background:#1e3a5f;color:#fff;border:0;padding:12px 18px;border-radius:8px;cursor:pointer;font-weight:600;width:100%;transition:background-color .15s ease}}
+button:hover{{background:#16304d}} :focus-visible{{outline:2px solid #1e3a5f;outline-offset:2px}} .red{{color:#dc2626}} .muted{{color:#7b7266;font-size:14px}}
 </style></head><body><div class="wrap"><div class="card"><h1>Narayan Bijur Bill Tracker</h1>
 <p class="muted">Bills, clients and outstanding amounts — in one place.</p><h2>{esc(title)}</h2>{body}</div></div></body></html>"""
     nav = f"""<aside>
@@ -567,36 +568,37 @@ button:hover{{transform:translateY(-1px);box-shadow:0 8px 20px rgba(37,99,235,.4
 <a href="/logout">Logout ({esc(user[0])})</a></aside>"""
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)} - Narayan Bijur Bill Tracker</title><style>
-*{{box-sizing:border-box}} body{{font-family:Inter,system-ui,-apple-system,Segoe UI,Arial,sans-serif;background:linear-gradient(180deg,#eef2ff 0%,#f8fafc 320px);color:#1f2937;margin:0}}
-.layout{{display:flex;min-height:100vh}} aside{{width:240px;background:linear-gradient(180deg,#0f2a4d,#1e3a8a 55%,#312e81);color:#fff;padding:22px 14px;flex-shrink:0;position:sticky;top:0;height:100vh}}
-.brand{{font-size:20px;font-weight:800;margin:0 0 26px 8px;line-height:1.2}} .brand span{{font-size:14px;font-weight:600;color:#93c5fd;letter-spacing:.4px;text-transform:uppercase}} aside a{{display:block;color:#cbd5e1;text-decoration:none;padding:10px 12px;border-radius:8px;margin:2px 0}}
-aside a:hover{{background:#1e3f66;color:#fff}} main{{flex:1;padding:28px 32px;max-width:1280px}}
-h1{{font-size:22px;margin:0 0 18px}} .kpis{{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:18px}}
-.kpi{{background:#fff;border:1px solid #e2e8f0;border-left:4px solid #2563eb;border-radius:14px;padding:18px;box-shadow:0 2px 10px rgba(15,40,80,.06)}} .kpi:nth-child(2){{border-left-color:#7c3aed}} .kpi:nth-child(3){{border-left-color:#059669}} .kpi:nth-child(4){{border-left-color:#dc2626}} .kpi b{{font-size:22px;display:block;margin-top:4px}}
-.kpi span{{color:#64748b;font-size:13px}} .card{{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:20px;margin-bottom:16px;box-shadow:0 4px 16px rgba(15,40,80,.06)}}
-table{{border-collapse:collapse;width:100%;font-size:14px}} th{{text-align:left;color:#64748b;font-size:12px;text-transform:uppercase;padding:10px 8px;border-bottom:1px solid #e2e8f0}}
-td{{padding:11px 8px;border-bottom:1px solid #f1f5f9}} tr:hover td{{background:#f8fafc}} .amt{{text-align:right;font-variant-numeric:tabular-nums}}
-input,select{{padding:9px 11px;margin:3px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px}}
-button,.btn{{background:linear-gradient(135deg,#2563eb,#7c3aed);transition:transform .15s ease,box-shadow .15s ease;box-shadow:0 4px 14px rgba(37,99,235,.35);color:#fff;border:0;padding:10px 16px;border-radius:8px;cursor:pointer;font-weight:600;text-decoration:none;display:inline-block}}
-button:hover{{transform:translateY(-1px);box-shadow:0 8px 20px rgba(37,99,235,.4)}} .badge{{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}}
-.b-draft{{background:#e2e8f0;color:#475569}} .b-sent{{background:#dbeafe;color:#1d4ed8}} .b-paid{{background:#dcfce7;color:#15803d}}
-.b-part{{background:#fef3c7;color:#b45309}} .b-over{{background:#fee2e2;color:#b91c1c}}
+<title>{esc(title)} - Narayan Bijur Bill Tracker</title><link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet"><style>
+*{{box-sizing:border-box}} body{{font-family:Inter,system-ui,-apple-system,Segoe UI,Arial,sans-serif;background:#f7f4ee;color:#1f1b16;margin:0}} a{{color:#1e3a5f}} :focus-visible{{outline:2px solid #1e3a5f;outline-offset:2px}}
+.layout{{display:flex;min-height:100vh}} aside{{width:240px;background:#201b16;color:#ece5d8;padding:20px 16px;flex-shrink:0;position:sticky;top:0;height:100vh}}
+.brand{{font-size:20px;font-weight:600;margin:0 0 24px;padding:0 12px;line-height:1.2}} .brand span{{font-size:13px;font-weight:400;color:#b3a893}} aside a{{display:flex;align-items:center;height:36px;color:#cfc6b8;text-decoration:none;padding:0 12px;border-radius:8px;margin:2px 0}}
+aside a:hover{{background:#2e2822;color:#f5efe4}} main{{flex:1;padding:24px 32px;max-width:1280px}}
+h1{{font-size:24px;font-weight:500;margin:0 0 16px}} h1::after{{content:"";display:block;width:32px;height:2px;background:#1e3a5f;margin-top:12px}} .kpis{{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:16px}}
+.kpi{{background:#fdfbf7;border:1px solid rgba(31,27,22,.1);border-radius:16px;padding:20px 24px}} .kpi b{{font-family:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:28px;font-weight:500;display:block;margin-top:8px;font-variant-numeric:tabular-nums}} .kpi b.acc{{color:#1e3a5f}}
+.kpi span{{color:#7b7266;font-size:13px}} .card{{background:#fdfbf7;border:1px solid rgba(31,27,22,.1);border-radius:16px;padding:24px;margin-bottom:16px;box-shadow:0 1px 2px rgba(31,27,22,.04)}}
+table{{border-collapse:collapse;width:100%;font-size:14px}} th{{text-align:left;color:#7b7266;font-size:12px;font-weight:500;padding:12px 8px;border-bottom:1px solid rgba(31,27,22,.1)}}
+td{{padding:12px 8px;border-bottom:1px solid #f0ebe0}} tr:hover td{{background:#f5f1e8}} .amt{{text-align:right;font-family:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}}
+input,select,textarea{{padding:10px 12px;margin:4px;border:1px solid rgba(31,27,22,.16);border-radius:8px;font-size:14px;background:#fff;color:#1f1b16}}
+input:focus,select:focus,textarea:focus{{outline:none;border-color:#1e3a5f;box-shadow:0 0 0 3px rgba(30,58,95,.15)}}
+button{{background:#1e3a5f;transition:background-color .15s ease;color:#fff;border:0;padding:10px 16px;border-radius:8px;cursor:pointer;font-weight:600;text-decoration:none;display:inline-block}}
+button:hover{{background:#16304d}} .btn{{background:#efe9df;transition:background-color .15s ease;color:#1f1b16;border:1px solid rgba(31,27,22,.14);padding:10px 16px;border-radius:8px;cursor:pointer;font-weight:600;text-decoration:none;display:inline-block}} .btn:hover{{background:#e7dfd0}} .badge{{padding:3px 8px;border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap}}
+.b-draft{{background:#ece7db;color:#5e554a}} .b-sent{{background:#dbe4ee;color:#1e3a5f}} .b-paid{{background:#dcf0e3;color:#166534}}
+.b-part{{background:#f7ead2;color:#92400e}} .b-over{{background:#fbe3e1;color:#b91c1c}}
 .topbar{{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap}}
 .topbar form input{{width:260px}}
 @media print{{aside,.topbar,.btn,button{{display:none!important}} main{{padding:0}} .card{{box-shadow:none;border:0}}}}
 .invoice-head{{display:flex;justify-content:space-between;align-items:flex-start}}
-.invoice-head h2{{font-size:26px;margin:0}} .invoice-meta{{text-align:right;color:#64748b}}
-.totals{{width:320px;margin-left:auto}} .totals td{{border:0}}
-.chart{{display:flex;align-items:flex-end;gap:10px;height:120px;padding-top:10px}}
-.kpi a{{color:inherit;text-decoration:underline}} .tabs{{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}} .tab{{padding:9px 16px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#334155;text-decoration:none;font-weight:600}} .tab.active{{background:linear-gradient(135deg,#2563eb,#7c3aed);color:#fff;border-color:transparent}}
-.bar{{flex:1;background:linear-gradient(180deg,#60a5fa,#2563eb);border-radius:6px 6px 0 0;min-height:4px}}
-.bar-wrap{{flex:1;text-align:center;font-size:11px;color:#64748b}}
-.warn{{background:#fffbeb;border:1px solid #fde68a;padding:12px;border-radius:10px}} .red{{color:#b91c1c}} .green{{color:#059669}} .purple{{color:#7c3aed}} .muted{{color:#64748b}}
-@media(max-width:1024px){{main{{padding:20px}} .kpis{{grid-template-columns:1fr 1fr}}}} @media(max-width:760px){{.layout{{flex-direction:column}} aside{{width:100%;height:auto;position:static}} .kpis{{grid-template-columns:1fr}}}}
+.invoice-head h2{{font-size:24px;font-weight:500;margin:0}} .invoice-meta{{text-align:right;color:#7b7266}}
+.totals{{width:320px;margin-left:auto;border-top:1px solid rgba(31,27,22,.16)}} .totals td{{border:0;padding:8px}}
+.chart{{display:flex;align-items:stretch;gap:16px;height:160px;padding-top:16px;border-bottom:1px solid rgba(31,27,22,.1)}}
+.kpi a{{color:inherit;text-decoration:underline}} .tabs{{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap}} .tab{{padding:10px 16px;border:1px solid rgba(31,27,22,.16);border-radius:8px;background:#fdfbf7;color:#5e554a;text-decoration:none;font-weight:600;transition:background-color .15s ease,color .15s ease}} .tab.active{{background:#1e3a5f;color:#fff;border-color:transparent}}
+.bar{{width:100%;max-width:56px;background:#ddd5c5;border-radius:4px 4px 0 0;min-height:4px}} .bar-now{{background:#1e3a5f}}
+.bar-wrap{{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:8px;text-align:center;font-family:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:12px;color:#7b7266}}
+.warn{{background:#faf3e0;border:1px solid #e8d9ac;padding:12px;border-radius:10px}} .red{{color:#dc2626}} .green{{color:#16a34a}} .muted{{color:#7b7266}}
+@media(max-width:1024px){{main{{padding:24px 20px}} .kpis{{grid-template-columns:1fr 1fr}}}} @media(max-width:760px){{.layout{{flex-direction:column}} aside{{width:100%;height:auto;position:static}} .kpis{{grid-template-columns:1fr}}}}
 </style></head><body><div class="layout">{nav}<main><div class="topbar"><div><a class="btn" href="/clients">+ New client</a>
 <a class="btn" href="/bills">+ New bill</a></div>
-<form method="get" action="/bills"><input name="search" placeholder="Search bill or client…"></form></div>
+<form method="get" action="/bills"><input name="search" placeholder="Search"></form></div>
 <h1>{esc(title)}</h1>{body}</main></div></body></html>"""
 
 
@@ -735,7 +737,7 @@ password your admin gave you, then set your own here.</p>"""))
         con2.close()
         periods = sorted(by_period)[-6:]
         mx = max(by_period.values()) if by_period else 1
-        bars = "".join(f"<div class='bar-wrap'><div class='bar' style='height:{by_period[pp]/mx*100:.0f}%'></div>{esc(pp)}<br>&#8377;{by_period[pp]:,.0f}</div>" for pp in periods)
+        bars = "".join(f"<div class='bar-wrap'><div class='bar{' bar-now' if pp == periods[-1] else ''}' style='height:{by_period[pp]/mx*100:.0f}%'></div>{esc(pp)}<br>&#8377;{by_period[pp]:,.0f}</div>" for pp in periods)
         top_tr = "".join(f"<tr><td>{esc(r['n'])}</td><td class='amt'>&#8377;{r['t']:,.2f}</td></tr>" for r in top)
         by_fy = defaultdict(float)
         for b in _money:
@@ -768,7 +770,7 @@ password your admin gave you, then set your own here.</p>"""))
             con3.close()
             _overdue_rows = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - _cash_received(b, _cash) - _tds.get(b['id'], 0)):,.2f}</td></tr>" for b in _my_overdue)
             self.send_html(page("Dashboard", u, f"""<div class="kpis">
-<div class="kpi"><span>My outstanding</span><b class="red"><a href="/outstanding">&#8377;{_my_out:,.2f}</a></b></div></div>
+<div class="kpi"><span>My outstanding</span><b class="acc"><a href="/outstanding">&#8377;{_my_out:,.2f}</a></b></div></div>
 <p class="muted">Your bills only — firm totals are shown to admin only.</p>
 <div class="card"><b>My overdue bills: <span class="red">{len(_my_overdue)}</span></b>
 <table><tr><th>Bill</th><th>Client</th><th>Period</th><th style="text-align:right">Balance due</th></tr>{_overdue_rows if _overdue_rows else '<tr><td colspan="4" class="muted">Nothing overdue.</td></tr>'}</table></div>
@@ -779,9 +781,9 @@ password your admin gave you, then set your own here.</p>"""))
             return
         body = f"""<div class="kpis">
 <div class="kpi"><span>Active clients</span><b>{clients}</b></div>
-<div class="kpi"><span>Total billed</span><b class="purple">&#8377;{billed:,.2f}</b></div>
-<div class="kpi"><span>Paid</span><b class="green">&#8377;{paid:,.2f}</b></div>
-<div class="kpi"><span>Outstanding</span><b class="red"><a href="/outstanding">&#8377;{outstanding:,.2f}</a></b></div></div>
+<div class="kpi"><span>Total billed</span><b>&#8377;{billed:,.2f}</b></div>
+<div class="kpi"><span>Paid</span><b>&#8377;{paid:,.2f}</b></div>
+<div class="kpi"><span>Outstanding</span><b class="acc"><a href="/outstanding">&#8377;{outstanding:,.2f}</a></b></div></div>
 <p class="muted">Draft bills (not counted above): &#8377;{draft_total:,.2f} — a bill counts toward billed and outstanding from the day it is Sent, Final or pro forma.</p>
 <div class="card"><b>Overdue bills: <span class="red">{len(overdue)}</span></b> &nbsp;|&nbsp;
 Check <a href="/not-billed">Not billed yet</a> before month-end so no company is missed.</div>
@@ -910,7 +912,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             if mx <= 0:
                 mx = 1
             return "".join(
-                f"<div class='bar-wrap'><div class='bar' style='height:{vals.get(fy, 0) / mx * 100:.0f}%'></div>"
+                f"<div class='bar-wrap'><div class='bar{' bar-now' if fy == fys[-1] else ''}' style='height:{vals.get(fy, 0) / mx * 100:.0f}%'></div>"
                 f"FY {esc(fy)}<br>&#8377;{vals.get(fy, 0):,.0f}</div>" for fy in fys)
 
         def fy_table(vals):
@@ -1063,7 +1065,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         else:
             summary_html = ""
         upload_form = """<form method="post" action="/upload-bill" enctype="multipart/form-data"><p><input type="file" name="bill_pdf" accept=".pdf,application/pdf" required> <button>Upload a bill PDF</button> <span class="muted">Upload one of our proforma invoice PDFs and the bill form will be filled in for you to check.</span></p></form>"""
-        body = upload_form + add_bill_form_html(clients, firms) + f"""<form method="get"><input name="search" placeholder="Search bill no., client or heading" value="{esc(qs.get("search", [""])[0])}">
+        body = upload_form + add_bill_form_html(clients, firms) + f"""<form method="get"><input name="search" placeholder="Search bill, client or heading" value="{esc(qs.get("search", [""])[0])}">
 <select name="status" onchange="this.form.submit()">{filt}</select>
 <select name="firm" onchange="this.form.submit()"><option value="">All firms</option>{firm_opts}</select>
 <select name="fy" onchange="this.form.submit()"><option value="">All fiscal years</option>{fy_opts}</select>
