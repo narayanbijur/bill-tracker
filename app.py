@@ -720,13 +720,13 @@ def add_bill_form_html(clients, firms, vals=None):
 <input name="bill_date" type="date" required value="{txt('bill_date')}">
 <input name="due_date" type="date" value="{txt('due_date')}">
 <input name="amount" id="bill_amount" type="number" step="0.01" placeholder="Amount (ex-GST)" required value="{txt('amount')}">
-<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="remember_fee"> Save this amount as this client’s usual fee for future bills</label>
+<label class="check-row"><input type="checkbox" name="remember_fee"> Save this amount as this client’s usual fee for future bills</label>
 <input name="gst_percent" type="number" step="0.01" value="{txt('gst_percent', '18')}" placeholder="GST %">
 <select name="status">{status_opts}</select>
 <input name="issued_by" list="firms" placeholder="Issued by (firm name)" value="{txt('issued_by')}">
 <datalist id="firms">{firm_opts}</datalist>
 <input name="notes" placeholder="Notes (service, etc.)" value="{txt('notes')}">
-<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="not_approved" value="1"{' checked' if v.get('not_approved') else ''}> Not approved (GST charged, but paid in cash without GST)</label>
+<label class="check-row"><input type="checkbox" name="not_approved" value="1"{' checked' if v.get('not_approved') else ''}> Not approved (GST charged, but paid in cash without GST)</label>
 <button>Add bill</button></p></form>"""
 
 
@@ -820,7 +820,7 @@ td{{padding:12px 8px;border-bottom:1px solid #f0ebe0}} tr:hover td{{background:#
 input,select,textarea{{padding:10px 12px;margin:4px;border:1px solid rgba(31,27,22,.16);border-radius:8px;font-size:14px;background:#fff;color:#1f1b16}}
 input:focus,select:focus,textarea:focus{{outline:none;border-color:#1e3a5f;box-shadow:0 0 0 3px rgba(30,58,95,.15)}}
 button{{background:#1e3a5f;transition:background-color .15s ease;color:#fff;border:0;padding:10px 16px;border-radius:8px;cursor:pointer;font-weight:600;text-decoration:none;display:inline-block}}
-button:hover{{background:#16304d}} .btn{{background:#efe9df;transition:background-color .15s ease;color:#1f1b16;border:1px solid rgba(31,27,22,.14);padding:10px 16px;border-radius:8px;cursor:pointer;font-weight:600;text-decoration:none;display:inline-block}} .btn:hover{{background:#e7dfd0}} .badge{{padding:3px 8px;border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap}}
+button:hover{{background:#16304d}} .check-row{{display:flex;align-items:flex-start;gap:12px;margin:18px 0;padding:14px 16px;border:1px solid rgba(31,27,22,.16);border-radius:10px;background:#fff;line-height:1.5;cursor:pointer;font-size:15px}} .check-row input[type=checkbox]{{width:24px;height:24px;flex:none;margin:1px 0 0;padding:0;accent-color:#1e3a5f}} .linklike{{background:none;color:#1e3a5f;padding:4px 0;font-weight:600;text-decoration:underline}} .linklike:hover{{background:none;color:#16304d}} .btn{{background:#efe9df;transition:background-color .15s ease;color:#1f1b16;border:1px solid rgba(31,27,22,.14);padding:10px 16px;border-radius:8px;cursor:pointer;font-weight:600;text-decoration:none;display:inline-block}} .btn:hover{{background:#e7dfd0}} .badge{{padding:3px 8px;border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap}}
 .b-draft{{background:#ece7db;color:#5e554a}} .b-sent{{background:#dbe4ee;color:#1e3a5f}} .b-paid{{background:#dcf0e3;color:#166534}}
 .b-part{{background:#f7ead2;color:#92400e}} .b-over{{background:#fbe3e1;color:#b91c1c}} .b-notapproved{{background:#facc15;color:#713f12}}
 .topbar{{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap}}
@@ -931,7 +931,7 @@ Password <input type="password" name="password" required></p>
 <p>Current password <input type="password" name="current" required></p>
 <p>New password <input type="password" id="npw1" name="new" required></p>
 <p>Confirm new password <input type="password" id="npw2" name="confirm" required></p>
-<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" onclick="var a=document.getElementById('npw1'),b=document.getElementById('npw2');a.type=b.type=this.checked?'text':'password'"> Show password</label>
+<label class="check-row"><input type="checkbox" onclick="var a=document.getElementById('npw1'),b=document.getElementById('npw2');a.type=b.type=this.checked?'text':'password'"> Show password</label>
 <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('npw1').value);this.textContent='Copied!'">Copy password</button>
 <button>Change password</button></form>
 <p class="muted">Use this on your first login too: log in with the temporary
@@ -1521,6 +1521,12 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <label style="display:block">Cash amount received (₹)<br><input name="cash_amount" type="number" step="0.01" min="0" placeholder="Cash amount received" required></label>
 <button>Mark settled — cash payment</button>
 <p class="muted">Records this cash amount as a payment and marks the bill Settled. The unpaid GST balance is written off — it will not show as outstanding. The bill stays marked Not approved (yellow), and this cash amount is not counted in the Paid totals.</p></form>"""
+        _remove_na_form = ""
+        if is_not_approved(r):
+            _remove_na_form = (f'<form method="post" action="/bill-not-approved">'
+                f'<input type="hidden" name="bill_id" value="{bill_id}">'
+                f'<input type="hidden" name="not_approved" value="0">'
+                f'<button class="linklike">Remove not approved mark</button></form>')
         if u[1] != "admin":
             self.send_html(page(f"Invoice {r['bill_no']}", u, f"""<div class="card{' not-approved' if is_not_approved(r) else ''}"><div class="invoice-head"><div>
 <h2>Invoice {esc(r['bill_no'])}</h2><p><b>{esc(r['heading'] or '')}</b></p><p class="muted">Period: {esc(r['period_label'])} | Fiscal year: {fiscal_year(r['bill_date'])} | Kind: {esc(r['bill_kind'] or 'Final')}</p>
@@ -1541,7 +1547,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 {'<tr><td>Settled / written off</td><td class="amt">&#8377;' + format(balance, ',.2f') + '</td></tr>' if r['status'] == 'Settled' else ''}</table>
 {_pay_table}
 <p><button onclick="window.print()">Print / Save as PDF</button></p>
-<form method="post" action="/bill-not-approved"><input type="hidden" name="bill_id" value="{bill_id}"><input type="hidden" name="not_approved" value="{'0' if is_not_approved(r) else '1'}"><button>{'Remove not approved mark' if is_not_approved(r) else 'Mark as not approved (GST charged, paid in cash without GST)'}</button></form>
+{_remove_na_form}
 {_cash_settle_form}
 {'<form method="post" action="/delete-bill" onsubmit="return confirm(\'Delete this bill? This cannot be undone.\')"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Delete bill</button></form>'}
 {'<form method="post" action="/convert-final"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Convert to final bill</button></form>' if (r['bill_kind'] or '') == 'Pro forma' else ''}
@@ -1556,8 +1562,8 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <select name="mode"><option>Bank transfer</option><option>Cash</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
 <label style="display:block">Paid by (if a different person/company paid)<br><input name="paid_by" placeholder="Name of person/company who actually paid"></label>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
-<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
-<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="not_approved_cash" value="1"> Not approved — cash payment, settle this bill (GST charged, but paid in cash without GST)</label>
+<label class="check-row"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
+<label class="check-row"><input type="checkbox" name="not_approved_cash" value="1"> Not approved — cash payment, settle this bill (GST charged, but paid in cash without GST)</label>
 <button>Record payment</button></form>
 <p class="muted">TDS deducted by the client is tax they withheld, not money received — it reduces the balance due but does not count as paid. Recording the full balance (received + TDS) marks the bill Paid; a part payment marks it Part-paid.</p></div>"""))
             return
@@ -1580,7 +1586,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 {'<tr><td>Settled / written off</td><td class="amt">&#8377;' + format(balance, ',.2f') + '</td></tr>' if r['status'] == 'Settled' else ''}</table>
 {_pay_table}
 <p><button onclick="window.print()">Print / Save as PDF</button></p>
-<form method="post" action="/bill-not-approved"><input type="hidden" name="bill_id" value="{bill_id}"><input type="hidden" name="not_approved" value="{'0' if is_not_approved(r) else '1'}"><button>{'Remove not approved mark' if is_not_approved(r) else 'Mark as not approved (GST charged, paid in cash without GST)'}</button></form>
+{_remove_na_form}
 {_cash_settle_form}
 {'<form method="post" action="/delete-bill" onsubmit="return confirm(\'Delete this bill? Its payment history is also removed. This cannot be undone.\')"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Delete bill (admin only)</button></form>' if u[1] == 'admin' else ''}
 {'<form method="post" action="/convert-final"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Convert to final bill</button></form>' if (r['bill_kind'] or '') == 'Pro forma' else ''}
@@ -1594,8 +1600,8 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <select name="mode"><option>Bank transfer</option><option>Cash</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
 <label style="display:block">Paid by (if a different person/company paid)<br><input name="paid_by" placeholder="Name of person/company who actually paid"></label>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
-<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
-<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="not_approved_cash" value="1"> Not approved — cash payment, settle this bill (GST charged, but paid in cash without GST)</label>
+<label class="check-row"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
+<label class="check-row"><input type="checkbox" name="not_approved_cash" value="1"> Not approved — cash payment, settle this bill (GST charged, but paid in cash without GST)</label>
 <button>Record payment</button></form>
 <p class="muted">TDS deducted by the client is tax they withheld, not money received — it reduces the balance due but does not count as paid. Recording the full balance (received + TDS) marks the bill Paid; a part payment marks it Part-paid.</p></div>"""
         self.send_html(page(f"Invoice {r['bill_no']}", u, body))
@@ -1683,7 +1689,7 @@ Bill: <b>{esc(r['bill_no'])}</b> — {esc(r['cname'])}<br>
 {f'<input name="created_by" value="{esc(r["created_by"] or "")}" placeholder="Created by (admin: reassign to another username)">' if u[1] == 'admin' else ''}
 <input name="issued_by" value="{esc(r['issued_by'] or '')}" placeholder="Issued by (firm name)">
 <input name="notes" value="{esc(r['notes'])}" placeholder="Notes">
-<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="not_approved" value="1"{' checked' if is_not_approved(r) else ''}> Not approved (GST charged, but paid in cash without GST)</label>
+<label class="check-row"><input type="checkbox" name="not_approved" value="1"{' checked' if is_not_approved(r) else ''}> Not approved (GST charged, but paid in cash without GST)</label>
 <button>Save bill</button></p></form>
 <p class="muted">Changing the amount recalculates the total with the GST % above.</p>"""
         self.send_html(page("Edit bill", u, body))
@@ -1713,7 +1719,7 @@ Bill: <b>{esc(r['bill_no'])}</b> — {esc(r['cname'])}<br>
 <input name="username" placeholder="New staff username" required>
 <input name="password" id="pw1" type="password" placeholder="Password" required>
 <input name="confirm" id="pw2" type="password" placeholder="Type password again" required>
-<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" onclick="var a=document.getElementById('pw1'),b=document.getElementById('pw2');a.type=b.type=this.checked?'text':'password'"> Show password</label>
+<label class="check-row"><input type="checkbox" onclick="var a=document.getElementById('pw1'),b=document.getElementById('pw2');a.type=b.type=this.checked?'text':'password'"> Show password</label>
 <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('pw1').value);this.textContent='Copied!'">Copy password</button>
 <select name="role"><option>staff</option><option>admin</option></select>
 <button>Add user</button></p></form>
@@ -1994,7 +2000,7 @@ Staff cannot change their own password — only an admin can, from this page.</p
                     return self.send_html(page("Cash settlement", u, "<p>You can only settle bills you put in.</p>"), 403)
                 if not is_not_approved(_b):
                     con.close()
-                    return self.send_html(page("Cash settlement", u, f"<p class='red'>This bill is not marked Not approved. Mark it Not approved first, then settle it as a cash payment.</p><p><a href='/bills/{f['bill_id']}'>Back to bill</a></p>"), 400)
+                    return self.send_html(page("Cash settlement", u, f"<p class='red'>This bill is not marked Not approved. Tick 'Not approved — cash payment, settle this bill' in Record payment below instead.</p><p><a href='/bills/{f['bill_id']}'>Back to bill</a></p>"), 400)
                 if _b["status"] in ("Settled", "Paid", "Balance billed"):
                     con.close()
                     return self.send_html(page("Cash settlement", u, f"<p class='red'>This bill is already {_b['status']} — it cannot be settled again.</p><p><a href='/bills/{f['bill_id']}'>Back to bill</a></p>"), 400)
