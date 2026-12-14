@@ -128,6 +128,7 @@ def init_db():
         "ALTER TABLE payments ADD COLUMN tds_amount REAL DEFAULT 0",
         "ALTER TABLE bills ADD COLUMN not_approved INTEGER DEFAULT 0",
         "ALTER TABLE payments ADD COLUMN paid_by TEXT",
+        "ALTER TABLE payments ADD COLUMN is_not_approved_cash INTEGER DEFAULT 0",
     ]:
         try:
             con.execute(alter)
@@ -138,7 +139,7 @@ def init_db():
     con.execute(f"""CREATE TABLE IF NOT EXISTS payments (
         id {id_type}, bill_id INTEGER NOT NULL, pay_date TEXT, amount REAL NOT NULL,
         mode TEXT, note TEXT, recorded_by TEXT, created_at TEXT, final_settlement INTEGER DEFAULT 0,
-        tds_amount REAL DEFAULT 0, paid_by TEXT)""")
+        tds_amount REAL DEFAULT 0, paid_by TEXT, is_not_approved_cash INTEGER DEFAULT 0)""")
     con.execute(f"""CREATE TABLE IF NOT EXISTS audit_log (
         id {id_type}, at TEXT NOT NULL, username TEXT NOT NULL,
         action TEXT NOT NULL, detail TEXT)""")
@@ -204,12 +205,25 @@ def not_approved_badge(bill):
 
 
 def cash_by_bill(con):
-    """Cash actually received per bill, from the payments table.
+    """Cash counted as Paid per bill, from the payments table.
 
-    This is the money-received figure: TDS lives in payments.tds_amount
-    and is never counted here."""
+    This is the money-received figure behind every Paid total and tab:
+    TDS lives in payments.tds_amount and is never counted here, and
+    neither is not-approved cash (GST charged, paid in cash without
+    GST) — that cash is recorded in payment history and settles the
+    bill, but Narayan does not want it in the Paid figures. Such
+    payments carry is_not_approved_cash=1 and are also kept out of
+    bills.amount_paid, so _cash_received stays consistent."""
     return {r["bill_id"]: (r["t"] or 0) for r in con.execute(
-        "SELECT bill_id, COALESCE(SUM(amount),0) AS t FROM payments GROUP BY bill_id").fetchall()}
+        "SELECT bill_id, COALESCE(SUM(CASE WHEN COALESCE(is_not_approved_cash,0)=0 "
+        "THEN amount ELSE 0 END),0) AS t FROM payments GROUP BY bill_id").fetchall()}
+
+
+def is_not_approved_cash(payment):
+    try:
+        return bool(payment["is_not_approved_cash"])
+    except Exception:
+        return False
 
 
 def _cash_received(bill, cash):
@@ -915,9 +929,10 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             b.bill_date AS bill_date, c.id AS cid
             FROM payments p JOIN bills b ON b.id=p.bill_id
             JOIN clients c ON c.id=b.client_id
-            WHERE b.bill_kind IS NULL OR b.bill_kind <> 'Pro forma'""").fetchall()
+            WHERE (b.bill_kind IS NULL OR b.bill_kind <> 'Pro forma')
+            AND COALESCE(p.is_not_approved_cash,0)=0""").fetchall()
         bills = con.execute("""SELECT b.id, b.client_id, b.bill_date, b.amount_paid,
-            COALESCE(SUM(p.amount), 0) AS tracked
+            COALESCE(SUM(CASE WHEN COALESCE(p.is_not_approved_cash,0)=0 THEN p.amount ELSE 0 END), 0) AS tracked
             FROM bills b LEFT JOIN payments p ON p.bill_id=b.id
             WHERE b.bill_kind IS NULL OR b.bill_kind <> 'Pro forma'
             GROUP BY b.id, b.client_id, b.bill_date, b.amount_paid""").fetchall()
@@ -1295,24 +1310,32 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         if u[1] != "admin" and r["created_by"] != u[0]:
             return self.send_html(page("Bill", u, "<p>You can only see bills you put in.</p>"), 403)
         paid = r["amount_paid"] or 0
+        _na_cash = sum(py["amount"] for py in _pays if is_not_approved_cash(py))
+        paid_display = paid + _na_cash
         tds = sum((py["tds_amount"] or 0) for py in _pays)
-        balance = r["total"] - paid - tds
+        balance = r["total"] - paid_display - tds
         _pay_rows = "".join(f"<tr><td>{esc(py['pay_date']) or '-'}</td><td class='amt'>&#8377;{py['amount']:,.2f}</td>"
             f"<td class='amt'>&#8377;{(py['tds_amount'] or 0):,.2f}</td>"
             f"<td>{esc(py['mode']) or ''}</td><td>{('Paid by: ' + esc(py['paid_by'])) if py['paid_by'] else ''}</td><td>{esc(py['note']) or ''}</td><td>{esc(py['recorded_by']) or ''}</td>"
-            f"<td>{'Final settlement' if py['final_settlement'] else ''}</td></tr>" for py in _pays)
-        _pay_sum = sum(py["amount"] for py in _pays)
+            f"<td>{'Not approved cash — not in Paid total' if is_not_approved_cash(py) else ('Final settlement' if py['final_settlement'] else '')}</td></tr>" for py in _pays)
+        _pay_sum = sum(py["amount"] for py in _pays if not is_not_approved_cash(py))
         if paid > _pay_sum + 0.01:
             _pay_rows += f"<tr><td>-</td><td class='amt'>&#8377;{paid - _pay_sum:,.2f}</td><td class='amt'>&#8377;0.00</td><td colspan='5' class='muted'>Earlier payments (before payment history tracking)</td></tr>"
         _gst_rate = r["gst_percent"] or 0
         _pay_table = f"""<div class="card"><b>Payment history</b>
 <table><tr><th>Date</th><th style="text-align:right">Amount</th><th style="text-align:right">TDS</th><th>Mode</th><th>Paid by</th><th>Note</th><th>Recorded by</th><th></th></tr>{_pay_rows if _pay_rows else '<tr><td colspan="8" class="muted">No payments recorded yet.</td></tr>'}</table>
 <p class="muted">GST portion of a payment (at { _gst_rate:.0f}%): amount x {_gst_rate:.0f} / (100 + {_gst_rate:.0f}). For a part payment, that is the part-bill GST for that payment. TDS is tax the client deducted — it is not money received.</p></div>"""
+        _cash_settle_form = ""
+        if is_not_approved(r) and r["status"] not in ("Settled", "Paid", "Balance billed"):
+            _cash_settle_form = f"""<form method="post" action="/bill-cash-settle"><input type="hidden" name="bill_id" value="{bill_id}">
+<label style="display:block">Cash amount received (₹)<br><input name="cash_amount" type="number" step="0.01" min="0" placeholder="Cash amount received" required></label>
+<button>Mark settled — cash payment</button>
+<p class="muted">Records this cash amount as a payment and marks the bill Settled. The unpaid GST balance is written off — it will not show as outstanding. The bill stays marked Not approved (yellow), and this cash amount is not counted in the Paid totals.</p></form>"""
         if u[1] != "admin":
             self.send_html(page(f"Invoice {r['bill_no']}", u, f"""<div class="card{' not-approved' if is_not_approved(r) else ''}"><div class="invoice-head"><div>
 <h2>Invoice {esc(r['bill_no'])}</h2><p><b>{esc(r['heading'] or '')}</b></p><p class="muted">Period: {esc(r['period_label'])} | Fiscal year: {fiscal_year(r['bill_date'])} | Kind: {esc(r['bill_kind'] or 'Final')}</p>
 {'<p class="muted"><b>PRO FORMA BILL</b> — not a final tax invoice. Convert it to a final bill when the amount is agreed.</p>' if (r['bill_kind'] or '') == 'Pro forma' else ''}
-{'<p class="muted"><b>Settled</b> — paid &#8377;' + format(paid, ',.2f') + ', balance &#8377;' + format(balance, ',.2f') + ' accepted as final settlement, not outstanding.</p>' if r['status'] == 'Settled' else ''}</div>
+{'<p class="muted"><b>Settled</b> — paid &#8377;' + format(paid_display, ',.2f') + ', balance &#8377;' + format(balance, ',.2f') + ' accepted as final settlement, not outstanding.</p>' if r['status'] == 'Settled' else ''}</div>
 <div class="invoice-meta"><div>{badge(r['status'])}{not_approved_badge(r)}</div><div>Bill date: {esc(r['bill_date'])}</div>
 <div>Due date: {esc(r['due_date']) or '-'}</div><div>Put in: {fmt_ts(r['created_at'])}</div></div></div>
 <p><b>Issued by:</b> {esc(r['issued_by'] or '')}<br><b>Bill to:</b> {esc(r['cname'])}<br>{esc(r['cgstin'])}<br>{esc(r['ccontact'])} {esc(r['cemail'])}<br>Office: {esc(r['coffice'])}</p>
@@ -1322,13 +1345,14 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <table class="totals"><tr><td>Subtotal</td><td class="amt">&#8377;{r['amount']:,.2f}</td></tr>
 <tr><td>GST ({r['gst_percent']:.0f}%)</td><td class="amt">&#8377;{r['total'] - r['amount']:,.2f}</td></tr>
 <tr><td><b>Total</b></td><td class="amt"><b>&#8377;{r['total']:,.2f}</b></td></tr>
-<tr><td>Paid</td><td class="amt">&#8377;{paid:,.2f}</td></tr>
+<tr><td>Paid{' (incl. not approved cash, not in Paid totals)' if _na_cash else ''}</td><td class="amt">&#8377;{paid_display:,.2f}</td></tr>
 <tr><td>TDS deducted</td><td class="amt">&#8377;{tds:,.2f}</td></tr>
 <tr><td><b>Balance due</b></td><td class="amt"><b>&#8377;{balance if r['status'] != 'Settled' else 0:,.2f}</b></td></tr>
 {'<tr><td>Settled / written off</td><td class="amt">&#8377;' + format(balance, ',.2f') + '</td></tr>' if r['status'] == 'Settled' else ''}</table>
 {_pay_table}
 <p><button onclick="window.print()">Print / Save as PDF</button></p>
 <form method="post" action="/bill-not-approved"><input type="hidden" name="bill_id" value="{bill_id}"><input type="hidden" name="not_approved" value="{'0' if is_not_approved(r) else '1'}"><button>{'Remove not approved mark' if is_not_approved(r) else 'Mark as not approved (GST charged, paid in cash without GST)'}</button></form>
+{_cash_settle_form}
 {'<form method="post" action="/delete-bill" onsubmit="return confirm(\'Delete this bill? This cannot be undone.\')"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Delete bill</button></form>'}
 {'<form method="post" action="/convert-final"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Convert to final bill</button></form>' if (r['bill_kind'] or '') == 'Pro forma' else ''}
 {'<p class="muted">Balance billed separately as bill id ' + str(r['balance_bill_id']) + ' — this bill\'s remaining balance is tracked there, not here.</p>' if r['balance_bill_id'] else ''}
@@ -1343,13 +1367,14 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <label style="display:block">Paid by (if a different person/company paid)<br><input name="paid_by" placeholder="Name of person/company who actually paid"></label>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
 <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
+<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="not_approved_cash" value="1"> Not approved — cash payment, settle this bill (GST charged, but paid in cash without GST)</label>
 <button>Record payment</button></form>
 <p class="muted">TDS deducted by the client is tax they withheld, not money received — it reduces the balance due but does not count as paid. Recording the full balance (received + TDS) marks the bill Paid; a part payment marks it Part-paid.</p></div>"""))
             return
         body = f"""<div class="card{' not-approved' if is_not_approved(r) else ''}"><div class="invoice-head"><div>
 <h2>Invoice {esc(r['bill_no'])}</h2><p><b>{esc(r['heading'] or '')}</b></p><p class="muted">Period: {esc(r['period_label'])} | Fiscal year: {fiscal_year(r['bill_date'])} | Kind: {esc(r['bill_kind'] or 'Final')}</p>
 {'<p class="muted"><b>PRO FORMA BILL</b> — not a final tax invoice. Convert it to a final bill when the amount is agreed.</p>' if (r['bill_kind'] or '') == 'Pro forma' else ''}
-{'<p class="muted"><b>Settled</b> — paid &#8377;' + format(paid, ',.2f') + ', balance &#8377;' + format(balance, ',.2f') + ' accepted as final settlement, not outstanding.</p>' if r['status'] == 'Settled' else ''}</div>
+{'<p class="muted"><b>Settled</b> — paid &#8377;' + format(paid_display, ',.2f') + ', balance &#8377;' + format(balance, ',.2f') + ' accepted as final settlement, not outstanding.</p>' if r['status'] == 'Settled' else ''}</div>
 <div class="invoice-meta"><div>{badge(r['status'])}{not_approved_badge(r)}</div><div>Bill date: {esc(r['bill_date'])}</div>
 <div>Due date: {esc(r['due_date']) or '-'}</div><div>Put in: {fmt_ts(r['created_at'])}</div></div></div>
 <p><b>Issued by:</b> {esc(r['issued_by'] or '')}<br><b>Bill to:</b> {esc(r['cname'])}<br>{esc(r['cgstin'])}<br>{esc(r['ccontact'])} {esc(r['cemail'])}<br>Office: {esc(r['coffice'])}</p>
@@ -1359,13 +1384,14 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <table class="totals"><tr><td>Subtotal</td><td class="amt">&#8377;{r['amount']:,.2f}</td></tr>
 <tr><td>GST ({r['gst_percent']:.0f}%)</td><td class="amt">&#8377;{r['total'] - r['amount']:,.2f}</td></tr>
 <tr><td><b>Total</b></td><td class="amt"><b>&#8377;{r['total']:,.2f}</b></td></tr>
-<tr><td>Paid</td><td class="amt">&#8377;{paid:,.2f}</td></tr>
+<tr><td>Paid{' (incl. not approved cash, not in Paid totals)' if _na_cash else ''}</td><td class="amt">&#8377;{paid_display:,.2f}</td></tr>
 <tr><td>TDS deducted</td><td class="amt">&#8377;{tds:,.2f}</td></tr>
 <tr><td><b>Balance due</b></td><td class="amt"><b>&#8377;{balance if r['status'] != 'Settled' else 0:,.2f}</b></td></tr>
 {'<tr><td>Settled / written off</td><td class="amt">&#8377;' + format(balance, ',.2f') + '</td></tr>' if r['status'] == 'Settled' else ''}</table>
 {_pay_table}
 <p><button onclick="window.print()">Print / Save as PDF</button></p>
 <form method="post" action="/bill-not-approved"><input type="hidden" name="bill_id" value="{bill_id}"><input type="hidden" name="not_approved" value="{'0' if is_not_approved(r) else '1'}"><button>{'Remove not approved mark' if is_not_approved(r) else 'Mark as not approved (GST charged, paid in cash without GST)'}</button></form>
+{_cash_settle_form}
 {'<form method="post" action="/delete-bill" onsubmit="return confirm(\'Delete this bill? Its payment history is also removed. This cannot be undone.\')"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Delete bill (admin only)</button></form>' if u[1] == 'admin' else ''}
 {'<form method="post" action="/convert-final"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Convert to final bill</button></form>' if (r['bill_kind'] or '') == 'Pro forma' else ''}
 {'<p class="muted">Balance billed separately as bill id ' + str(r['balance_bill_id']) + ' — this bill\'s remaining balance is tracked there, not here.</p>' if r['balance_bill_id'] else ''}
@@ -1379,6 +1405,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <label style="display:block">Paid by (if a different person/company paid)<br><input name="paid_by" placeholder="Name of person/company who actually paid"></label>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
 <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
+<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="not_approved_cash" value="1"> Not approved — cash payment, settle this bill (GST charged, but paid in cash without GST)</label>
 <button>Record payment</button></form>
 <p class="muted">TDS deducted by the client is tax they withheld, not money received — it reduces the balance due but does not count as paid. Recording the full balance (received + TDS) marks the bill Paid; a part payment marks it Part-paid.</p></div>"""
         self.send_html(page(f"Invoice {r['bill_no']}", u, body))
@@ -1555,7 +1582,7 @@ Staff cannot change their own password — only an admin can, from this page.</p
             FROM bills b JOIN clients c ON c.id=b.client_id ORDER BY b.id""").fetchall()
         clients = con.execute("SELECT * FROM clients ORDER BY name").fetchall()
         activity = con.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 500").fetchall()
-        pays = con.execute("""SELECT b.bill_no, c.name, p.pay_date, p.amount, p.tds_amount, p.mode, p.paid_by, p.note, p.recorded_by, p.final_settlement
+        pays = con.execute("""SELECT b.bill_no, c.name, p.pay_date, p.amount, p.tds_amount, p.mode, p.paid_by, p.note, p.recorded_by, p.final_settlement, p.is_not_approved_cash
             FROM payments p JOIN bills b ON b.id=p.bill_id JOIN clients c ON c.id=b.client_id ORDER BY p.id""").fetchall()
         _cash = cash_by_bill(con)
         _tds = tds_by_bill(con)
@@ -1575,8 +1602,9 @@ Staff cannot change their own password — only an admin can, from this page.</p
             {"f": "Draft bills (not counted above)", "a": _draft},
             {"f": "Not approved (GST charged, paid in cash without GST)", "a": not_approved_total(bills)},
         ], ["f", "a"])
-        sheet("Payments", ["Bill no", "Client", "Date", "Amount", "TDS", "Mode", "Paid by", "Note", "Recorded by", "Final settlement"],
-              pays, ["bill_no", "name", "pay_date", "amount", "tds_amount", "mode", "paid_by", "note", "recorded_by", "final_settlement"])
+        pays = [dict(p, _na_cash="Yes — not in Paid totals" if is_not_approved_cash(p) else "") for p in pays]
+        sheet("Payments", ["Bill no", "Client", "Date", "Amount", "TDS", "Mode", "Paid by", "Note", "Recorded by", "Final settlement", "Not approved cash"],
+              pays, ["bill_no", "name", "pay_date", "amount", "tds_amount", "mode", "paid_by", "note", "recorded_by", "final_settlement", "_na_cash"])
         sheet("Clients", ["Client", "GSTIN", "Contact", "Phone", "Email", "Office", "Cycle", "Fee", "Active", "Created by"],
               clients, ["name", "gstin", "contact", "phone", "email", "office", "cycle", "fee", "active", "created_by"])
         sheet("Activity", ["When", "Staff", "Action", "Detail"],
@@ -1663,18 +1691,27 @@ Staff cannot change their own password — only an admin can, from this page.</p
                     return self.send_html(page("Record payment", u, f"<p class='red'>Amount received plus TDS (Rs {amt + tds:,.2f}) is more than the balance due on this bill (Rs {remaining:,.2f}). Check the figures and try again — nothing was recorded.</p>"), 400)
                 new_paid = (r["amount_paid"] or 0) + amt
                 new_tds = tds_so_far + tds
-                if f.get("final_settlement"):
+                _na_cash = bool(f.get("not_approved_cash"))
+                if f.get("final_settlement") or _na_cash:
                     status = "Settled"
                 else:
                     status = "Paid" if new_paid + new_tds >= r["total"] - 0.01 else "Part-paid"
-                con.execute("UPDATE bills SET amount_paid=?, status=? WHERE id=?", (new_paid, status, int(f["bill_id"])))
+                if _na_cash:
+                    # Not-approved cash settles the bill but is kept out
+                    # of amount_paid so it never enters Paid totals/tabs.
+                    con.execute("UPDATE bills SET status=?, not_approved=1 WHERE id=?", (status, int(f["bill_id"])))
+                else:
+                    con.execute("UPDATE bills SET amount_paid=?, status=? WHERE id=?", (new_paid, status, int(f["bill_id"])))
                 _paid_by = (f.get("paid_by") or "").strip()
-                con.execute("""INSERT INTO payments (bill_id, pay_date, amount, mode, note, recorded_by, created_at, final_settlement, tds_amount, paid_by)
-                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                con.execute("""INSERT INTO payments (bill_id, pay_date, amount, mode, note, recorded_by, created_at, final_settlement, tds_amount, paid_by, is_not_approved_cash)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                     (int(f["bill_id"]), f.get("pay_date") or now_ist().strftime("%Y-%m-%d"), amt,
-                     f.get("mode", ""), f.get("note", ""), u[0], now_ist().strftime("%Y-%m-%d %H:%M"),
-                     1 if f.get("final_settlement") else 0, tds, _paid_by))
-                log_action(con, u[0], "Recorded payment", f"Bill id {f['bill_id']}: Rs {amt:,.2f} received" + (f" (paid by {_paid_by})" if _paid_by else "") + (f" + Rs {tds:,.2f} TDS deducted" if tds else "") + f" -> {status}" + (" (final settlement, balance Rs " + format(r["total"] - new_paid - new_tds, ",.2f") + " accepted)" if status == "Settled" else ""))
+                     "Cash" if _na_cash else f.get("mode", ""),
+                     ((f.get("note", "") + " — ") if f.get("note") else "") + "Not approved — cash payment, GST not paid" if _na_cash else f.get("note", ""),
+                     u[0], now_ist().strftime("%Y-%m-%d %H:%M"),
+                     1 if (f.get("final_settlement") or _na_cash) else 0, tds, _paid_by,
+                     1 if _na_cash else 0))
+                log_action(con, u[0], "Recorded payment", f"Bill id {f['bill_id']}: Rs {amt:,.2f} received" + (" (not approved — cash payment, GST not paid)" if _na_cash else "") + (f" (paid by {_paid_by})" if _paid_by else "") + (f" + Rs {tds:,.2f} TDS deducted" if tds else "") + f" -> {status}" + (" (final settlement, balance Rs " + format(r["total"] - new_paid - new_tds, ",.2f") + " accepted)" if status == "Settled" else ""))
                 con.commit()
             con.close()
             return self.redirect(f"/bills/{f['bill_id']}")
@@ -1755,6 +1792,43 @@ Staff cannot change their own password — only an admin can, from this page.</p
                 _na = 1 if f.get("not_approved") == "1" else 0
                 con.execute("UPDATE bills SET not_approved=? WHERE id=?", (_na, int(f["bill_id"])))
                 log_action(con, u[0], "Marked bill not approved" if _na else "Removed not approved mark", _b["bill_no"])
+                con.commit(); con.close()
+                return self.redirect(f"/bills/{f['bill_id']}")
+            if path == "/bill-cash-settle":
+                _b = con.execute("SELECT * FROM bills WHERE id=?", (int(f["bill_id"]),)).fetchone()
+                if not _b:
+                    con.close()
+                    return self.send_html(page("Bill not found", u, "<p>No such bill.</p>"), 404)
+                if u[1] != "admin" and _b["created_by"] != u[0]:
+                    con.close()
+                    return self.send_html(page("Cash settlement", u, "<p>You can only settle bills you put in.</p>"), 403)
+                if not is_not_approved(_b):
+                    con.close()
+                    return self.send_html(page("Cash settlement", u, f"<p class='red'>This bill is not marked Not approved. Mark it Not approved first, then settle it as a cash payment.</p><p><a href='/bills/{f['bill_id']}'>Back to bill</a></p>"), 400)
+                if _b["status"] in ("Settled", "Paid", "Balance billed"):
+                    con.close()
+                    return self.send_html(page("Cash settlement", u, f"<p class='red'>This bill is already {_b['status']} — it cannot be settled again.</p><p><a href='/bills/{f['bill_id']}'>Back to bill</a></p>"), 400)
+                try:
+                    cash = float(f.get("cash_amount") or 0)
+                except ValueError:
+                    con.close()
+                    return self.send_html(page("Cash settlement", u, "<p class='red'>The cash amount must be a number.</p>"), 400)
+                _tds_total = con.execute("SELECT COALESCE(SUM(tds_amount),0) AS t FROM payments WHERE bill_id=?", (_b["id"],)).fetchone()["t"] or 0
+                _na_so_far = con.execute("SELECT COALESCE(SUM(amount),0) AS t FROM payments WHERE bill_id=? AND COALESCE(is_not_approved_cash,0)=1", (_b["id"],)).fetchone()["t"] or 0
+                _remaining = _b["total"] - (_b["amount_paid"] or 0) - _tds_total - _na_so_far
+                if cash <= 0 or cash > round(_remaining, 2) + 0.001:
+                    con.close()
+                    return self.send_html(page("Cash settlement", u, f"<p class='red'>Cash amount (Rs {cash:,.2f}) must be more than zero and not more than the balance due on this bill (Rs {_remaining:,.2f}). Nothing was recorded.</p><p><a href='/bills/{f['bill_id']}'>Back to bill</a></p>"), 400)
+                # Cash is recorded in payment history but kept out of
+                # amount_paid so it never enters Paid totals/tabs.
+                con.execute("UPDATE bills SET status='Settled', not_approved=1 WHERE id=?", (_b["id"],))
+                con.execute("""INSERT INTO payments (bill_id, pay_date, amount, mode, note, recorded_by, created_at, final_settlement, tds_amount, paid_by, is_not_approved_cash)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (_b["id"], now_ist().strftime("%Y-%m-%d"), cash, "Cash",
+                     "Not approved — cash payment, GST not paid", u[0],
+                     now_ist().strftime("%Y-%m-%d %H:%M"), 1, 0, "", 1))
+                log_action(con, u[0], "Settled not approved bill — cash payment",
+                           f"{_b['bill_no']}: Rs {cash:,.2f} cash received, balance Rs {_remaining - cash:,.2f} (GST not paid) written off -> Settled")
                 con.commit(); con.close()
                 return self.redirect(f"/bills/{f['bill_id']}")
             if path == "/delete-bill":
