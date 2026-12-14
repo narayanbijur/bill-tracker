@@ -105,7 +105,7 @@ def init_db():
             period_label TEXT NOT NULL, bill_date TEXT NOT NULL,
             due_date TEXT, amount REAL NOT NULL, gst_percent REAL DEFAULT 18,
             total REAL NOT NULL, status TEXT NOT NULL DEFAULT 'Draft',
-            notes TEXT, created_by TEXT, amount_paid REAL DEFAULT 0, issued_by TEXT, created_at TEXT, bill_kind TEXT DEFAULT 'Final', balance_bill_id INTEGER, heading TEXT)""",
+            notes TEXT, created_by TEXT, amount_paid REAL DEFAULT 0, issued_by TEXT, created_at TEXT, bill_kind TEXT DEFAULT 'Final', balance_bill_id INTEGER, heading TEXT, not_approved INTEGER DEFAULT 0)""",
     ]:
         con.execute(stmt)
     # Commit the base tables first. On PostgreSQL a failed statement
@@ -126,6 +126,8 @@ def init_db():
         "ALTER TABLE bills ADD COLUMN balance_bill_id INTEGER",
         "ALTER TABLE bills ADD COLUMN heading TEXT",
         "ALTER TABLE payments ADD COLUMN tds_amount REAL DEFAULT 0",
+        "ALTER TABLE bills ADD COLUMN not_approved INTEGER DEFAULT 0",
+        "ALTER TABLE payments ADD COLUMN paid_by TEXT",
     ]:
         try:
             con.execute(alter)
@@ -136,7 +138,7 @@ def init_db():
     con.execute(f"""CREATE TABLE IF NOT EXISTS payments (
         id {id_type}, bill_id INTEGER NOT NULL, pay_date TEXT, amount REAL NOT NULL,
         mode TEXT, note TEXT, recorded_by TEXT, created_at TEXT, final_settlement INTEGER DEFAULT 0,
-        tds_amount REAL DEFAULT 0)""")
+        tds_amount REAL DEFAULT 0, paid_by TEXT)""")
     con.execute(f"""CREATE TABLE IF NOT EXISTS audit_log (
         id {id_type}, at TEXT NOT NULL, username TEXT NOT NULL,
         action TEXT NOT NULL, detail TEXT)""")
@@ -173,6 +175,32 @@ def counts_toward_billing(bill):
     been sent: any status except Draft, for both Final and pro forma
     bills. A Draft bill counts nowhere until its status becomes Sent."""
     return (bill["status"] or "") != "Draft"
+
+
+def is_not_approved(bill):
+    """A bill marked 'not approved': GST was charged on the bill but the
+    client paid in cash without GST. Purely a tracking flag — counting
+    is unchanged; the bill still counts in billed/outstanding/paid."""
+    try:
+        return bool(bill["not_approved"])
+    except Exception:
+        return False
+
+
+def not_approved_total(bills):
+    """Total of not-approved bills that count toward billing (non-Draft)."""
+    return sum(b["total"] for b in bills
+               if counts_toward_billing(b) and is_not_approved(b))
+
+
+def row_class(bill):
+    """Yellow row for not-approved bills, everywhere bills are listed."""
+    return " class='not-approved'" if is_not_approved(bill) else ""
+
+
+def not_approved_badge(bill):
+    return (' <span class="badge b-notapproved">Not approved</span>'
+            if is_not_approved(bill) else "")
 
 
 def cash_by_bill(con):
@@ -437,9 +465,24 @@ def parse_proforma_pdf(data):
     m = re.search(r"Total Payable\s+Rs\.\s+([\d,]+\.\d{2})", text)
     if m:
         out["total_payable"] = _parse_money(m.group(1))
-    if out["invoice_no"] is None and out["amount"] is None:
-        out["warnings"].append("This does not look like one of our proforma invoices — no invoice number or amount was found.")
     return out
+
+
+def client_name_from_filename(filename):
+    """Guess a client name from an uploaded file's name, e.g.
+    'PALZ_CARGO_LOGISTICS_PRIVATE_LIMITED_17_ggr4.pdf' ->
+    'Palz Cargo Logistics Private Limited'. The trailing _NN_xxxx
+    suffix chat apps add to uploads is stripped. Returns '' when the
+    name is too generic to be a company (bill.pdf, scan.pdf, ...)."""
+    name = re.sub(r"\.pdf$", "", filename or "", flags=re.I)
+    name = re.sub(r"_\d+_[A-Za-z0-9]+$", "", name)
+    name = re.sub(r"_\d+$", "", name)
+    name = re.sub(r"[\s_\-]+", " ", name).strip(" .")
+    if not name or name.lower() in ("bill", "invoice", "scan", "document",
+                                     "proforma", "proforma invoice",
+                                     "tax invoice", "receipt"):
+        return ""
+    return name.title()
 
 
 def add_bill_form_html(clients, firms, vals=None):
@@ -488,6 +531,7 @@ def add_bill_form_html(clients, firms, vals=None):
 <input name="issued_by" list="firms" placeholder="Issued by (firm name)" value="{txt('issued_by')}">
 <datalist id="firms">{firm_opts}</datalist>
 <input name="notes" placeholder="Notes (service, etc.)" value="{txt('notes')}">
+<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="not_approved" value="1"{' checked' if v.get('not_approved') else ''}> Not approved (GST charged, but paid in cash without GST)</label>
 <button>Add bill</button></p></form>"""
 
 
@@ -573,17 +617,17 @@ button:hover{{background:#16304d}} :focus-visible{{outline:2px solid #1e3a5f;out
 .layout{{display:flex;min-height:100vh}} aside{{width:240px;background:#201b16;color:#ece5d8;padding:20px 16px;flex-shrink:0;position:sticky;top:0;height:100vh}}
 .brand{{font-size:20px;font-weight:600;margin:0 0 24px;padding:0 12px;line-height:1.2}} .brand span{{font-size:13px;font-weight:400;color:#b3a893}} aside a{{display:flex;align-items:center;height:36px;color:#cfc6b8;text-decoration:none;padding:0 12px;border-radius:8px;margin:2px 0}}
 aside a:hover{{background:#2e2822;color:#f5efe4}} main{{flex:1;padding:24px 32px;max-width:1280px}}
-h1{{font-size:24px;font-weight:500;margin:0 0 16px}} h1::after{{content:"";display:block;width:32px;height:2px;background:#1e3a5f;margin-top:12px}} .kpis{{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:16px}}
+h1{{font-size:24px;font-weight:500;margin:0 0 16px}} h1::after{{content:"";display:block;width:32px;height:2px;background:#1e3a5f;margin-top:12px}} .kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:16px}}
 .kpi{{background:#fdfbf7;border:1px solid rgba(31,27,22,.1);border-radius:16px;padding:20px 24px}} .kpi b{{font-family:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:28px;font-weight:500;display:block;margin-top:8px;font-variant-numeric:tabular-nums}} .kpi b.acc{{color:#1e3a5f}} .kpi b.purple{{color:#7c3aed}} .kpi b.green{{color:#059669}} .kpi b.red{{color:#dc2626}}
-.kpi span{{color:#7b7266;font-size:13px}} .card{{background:#fdfbf7;border:1px solid rgba(31,27,22,.1);border-radius:16px;padding:24px;margin-bottom:16px;box-shadow:0 1px 2px rgba(31,27,22,.04)}}
+.kpi span{{color:#7b7266;font-size:13px}} .kpi b.yellow{{color:#a16207}} .kpi-notapproved{{background:#fef9c3;border-color:#eab308}} .card{{background:#fdfbf7;border:1px solid rgba(31,27,22,.1);border-radius:16px;padding:24px;margin-bottom:16px;box-shadow:0 1px 2px rgba(31,27,22,.04)}}
 table{{border-collapse:collapse;width:100%;font-size:14px}} th{{text-align:left;color:#7b7266;font-size:12px;font-weight:500;padding:12px 8px;border-bottom:1px solid rgba(31,27,22,.1)}}
-td{{padding:12px 8px;border-bottom:1px solid #f0ebe0}} tr:hover td{{background:#f5f1e8}} .amt{{text-align:right;font-family:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}}
+td{{padding:12px 8px;border-bottom:1px solid #f0ebe0}} tr:hover td{{background:#f5f1e8}} tr.not-approved td{{background:#fef08a}} tr.not-approved:hover td{{background:#fde047}} .card.not-approved{{background:#fef9c3;border-color:#eab308}} .amt{{text-align:right;font-family:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}}
 input,select,textarea{{padding:10px 12px;margin:4px;border:1px solid rgba(31,27,22,.16);border-radius:8px;font-size:14px;background:#fff;color:#1f1b16}}
 input:focus,select:focus,textarea:focus{{outline:none;border-color:#1e3a5f;box-shadow:0 0 0 3px rgba(30,58,95,.15)}}
 button{{background:#1e3a5f;transition:background-color .15s ease;color:#fff;border:0;padding:10px 16px;border-radius:8px;cursor:pointer;font-weight:600;text-decoration:none;display:inline-block}}
 button:hover{{background:#16304d}} .btn{{background:#efe9df;transition:background-color .15s ease;color:#1f1b16;border:1px solid rgba(31,27,22,.14);padding:10px 16px;border-radius:8px;cursor:pointer;font-weight:600;text-decoration:none;display:inline-block}} .btn:hover{{background:#e7dfd0}} .badge{{padding:3px 8px;border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap}}
 .b-draft{{background:#ece7db;color:#5e554a}} .b-sent{{background:#dbe4ee;color:#1e3a5f}} .b-paid{{background:#dcf0e3;color:#166534}}
-.b-part{{background:#f7ead2;color:#92400e}} .b-over{{background:#fbe3e1;color:#b91c1c}}
+.b-part{{background:#f7ead2;color:#92400e}} .b-over{{background:#fbe3e1;color:#b91c1c}} .b-notapproved{{background:#facc15;color:#713f12}}
 .topbar{{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap}}
 .topbar form input{{width:260px}}
 @media print{{aside,.topbar,.btn,button{{display:none!important}} main{{padding:0}} .card{{box-shadow:none;border:0}}}}
@@ -752,25 +796,26 @@ password your admin gave you, then set your own here.</p>"""))
             k = "0-30 days" if days <= 30 else "31-60 days" if days <= 60 else "60+ days"
             aging[k] += (b["total"] - _cash_received(b, _cash) - _tds.get(b["id"], 0))
         aging_tr = "".join(f"<tr><td>{k}</td><td class='amt'>&#8377;{v:,.2f}</td></tr>" for k, v in aging.items())
-        tr = "".join(f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td><a href='/clients/{r['client_id']}'>{esc(r['cname'])}</a></td>"
+        tr = "".join(f"<tr{row_class(r)}><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td><a href='/clients/{r['client_id']}'>{esc(r['cname'])}</a></td>"
                      f"<td>{esc(r['period_label'])}</td><td class='amt'>&#8377;{r['total']:,.2f}</td>"
-                     f"<td>{badge(r['status'])}</td></tr>" for r in recent)
+                     f"<td>{badge(r['status'])}{not_approved_badge(r)}</td></tr>" for r in recent)
         if u[1] != "admin":
             bills = [b for b in bills if b["created_by"] == u[0]]
             recent = [r for r in recent if r["created_by"] == u[0]]
             from collections import Counter as _C
             sc = _C(b["status"] for b in bills)
             str_ = "".join(f"<tr><td>{esc(k)}</td><td>{v}</td></tr>" for k, v in sorted(sc.items()))
-            str_recent = "".join(f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td>{esc(r['cname'])}</td><td>{esc(r['period_label'])}</td><td>{badge(r['status'])}</td></tr>" for r in recent)
+            str_recent = "".join(f"<tr{row_class(r)}><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td>{esc(r['cname'])}</td><td>{esc(r['period_label'])}</td><td>{badge(r['status'])}{not_approved_badge(r)}</td></tr>" for r in recent)
             _mine = [b for b in bills if counts_toward_billing(b)]
             _my_out = billing_totals(_mine, _cash, _tds)["outstanding"]
             con3 = db()
             _my_overdue = con3.execute("""SELECT b.*, c.name AS cname FROM bills b
                 JOIN clients c ON c.id=b.client_id WHERE b.status='Overdue' AND b.created_by=? ORDER BY b.due_date""", (u[0],)).fetchall()
             con3.close()
-            _overdue_rows = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - _cash_received(b, _cash) - _tds.get(b['id'], 0)):,.2f}</td></tr>" for b in _my_overdue)
+            _overdue_rows = "".join(f"<tr{row_class(b)}><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - _cash_received(b, _cash) - _tds.get(b['id'], 0)):,.2f}</td></tr>" for b in _my_overdue)
             self.send_html(page("Dashboard", u, f"""<div class="kpis">
-<div class="kpi"><span>My outstanding</span><b class="red"><a href="/outstanding">&#8377;{_my_out:,.2f}</a></b></div></div>
+<div class="kpi"><span>My outstanding</span><b class="red"><a href="/outstanding">&#8377;{_my_out:,.2f}</a></b></div>
+<div class="kpi kpi-notapproved"><span>My not approved</span><b class="yellow"><a href="/bills?not_approved=1">&#8377;{not_approved_total(bills):,.2f}</a></b></div></div>
 <p class="muted">Your bills only — firm totals are shown to admin only.</p>
 <div class="card"><b>My overdue bills: <span class="red">{len(_my_overdue)}</span></b>
 <table><tr><th>Bill</th><th>Client</th><th>Period</th><th style="text-align:right">Balance due</th></tr>{_overdue_rows if _overdue_rows else '<tr><td colspan="4" class="muted">Nothing overdue.</td></tr>'}</table></div>
@@ -783,7 +828,9 @@ password your admin gave you, then set your own here.</p>"""))
 <div class="kpi"><span>Active clients</span><b>{clients}</b></div>
 <div class="kpi"><span>Total billed</span><b class="purple">&#8377;{billed:,.2f}</b></div>
 <div class="kpi"><span>Paid</span><b class="green">&#8377;{paid:,.2f}</b></div>
-<div class="kpi"><span>Outstanding</span><b class="red"><a href="/outstanding">&#8377;{outstanding:,.2f}</a></b></div></div>
+<div class="kpi"><span>Outstanding</span><b class="red"><a href="/outstanding">&#8377;{outstanding:,.2f}</a></b></div>
+<div class="kpi kpi-notapproved"><span>Not approved</span><b class="yellow"><a href="/bills?not_approved=1">&#8377;{not_approved_total(bills):,.2f}</a></b></div></div>
+<p class="muted">Not approved = GST was charged on the bill but the client paid in cash without GST. Those bills are shown in yellow everywhere; they still count in billed, paid and outstanding as usual.</p>
 <p class="muted">Draft bills (not counted above): &#8377;{draft_total:,.2f} — a bill counts toward billed and outstanding from the day it is Sent, Final or pro forma.</p>
 <div class="card"><b>Overdue bills: <span class="red">{len(overdue)}</span></b> &nbsp;|&nbsp;
 Check <a href="/not-billed">Not billed yet</a> before month-end so no company is missed.</div>
@@ -832,14 +879,14 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             summary = f"Total still due on these bills: &#8377;{remaining_total:,.2f}"
             empty = "Nothing outstanding."
         tr = "".join(
-            f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td>"
+            f"<tr{row_class(r)}><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td>"
             f"<td><a href='/clients/{r['client_id']}'>{esc(r['cname'])}</a></td>"
             f"<td>{esc(r['period_label'])}</td><td>{esc(r['bill_kind'] or 'Final')}</td>"
             f"{'<td class=\'amt\'>&#8377;' + format(r['total'], ',.2f') + '</td>' if u[1] == 'admin' else ''}"
             f"<td class='amt'>&#8377;{_cash_received(r, _cash):,.2f}</td>"
             f"<td class='amt'>&#8377;{_tds.get(r['id'], 0):,.2f}</td>"
             f"<td class='amt'><b>&#8377;{_balance_due(r, _cash, _tds):,.2f}</b></td>"
-            f"<td>{esc(r['due_date'])}</td><td>{badge(r['status'])}</td></tr>"
+            f"<td>{esc(r['due_date'])}</td><td>{badge(r['status'])}{not_approved_badge(r)}</td></tr>"
             for r in shown)
         tabs = _paid_remaining_tabs(
             view, paid_total, remaining_total,
@@ -1016,6 +1063,8 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         fy_filter = qs.get("fy", [""])[0]
         if fy_filter:
             rows = [r for r in rows if fiscal_year(r["bill_date"]) == fy_filter]
+        if qs.get("not_approved", [""])[0] == "1":
+            rows = [r for r in rows if is_not_approved(r)]
         search = qs.get("search", [""])[0].lower()
         if search:
             rows = [r for r in rows if search in r["bill_no"].lower() or search in r["cname"].lower() or search in (r["heading"] or "").lower()]
@@ -1041,14 +1090,14 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
                     f"<td class='amt'>&#8377;{_tds.get(r['id'], 0):,.2f}</td>"
                     f"<td class='amt'>&#8377;{_balance_due(r, _cash, _tds):,.2f}</td>")
 
-        tr = "".join(f"<tr><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td><a href='/clients/{r['client_id']}'>{esc(r['cname'])}</a></td>"
+        tr = "".join(f"<tr{row_class(r)}><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td><a href='/clients/{r['client_id']}'>{esc(r['cname'])}</a></td>"
                      f"<td>{esc(r['bill_kind'] or 'Final')}</td><td>{esc(r['heading'] or '')}</td><td>{esc(r['period_label'])}</td><td>{fiscal_year(r['bill_date'])}</td><td>{esc(r['bill_date'])}</td>"
-                     f"{'<td class=\'amt\'>&#8377;' + format(r['total'], ',.2f') + '</td>' if u[1] == 'admin' else ''}{_amt_cells(r)}<td>{badge(r['status'])}</td><td>{esc(r['created_by'])}</td><td>{esc(r['issued_by'] or '')}</td>{'<td>' + fmt_ts(r['created_at']) + '</td>' if u[1] == 'admin' else ''}<td><a href='/edit-bill/{r['id']}'>Edit</a></td></tr>" for r in rows)
+                     f"{'<td class=\'amt\'>&#8377;' + format(r['total'], ',.2f') + '</td>' if u[1] == 'admin' else ''}{_amt_cells(r)}<td>{badge(r['status'])}{not_approved_badge(r)}</td><td>{esc(r['created_by'])}</td><td>{esc(r['issued_by'] or '')}</td>{'<td>' + fmt_ts(r['created_at']) + '</td>' if u[1] == 'admin' else ''}<td><a href='/edit-bill/{r['id']}'>Edit</a></td></tr>" for r in rows)
         filt = "".join(f"<option {'selected' if s == status else ''}>{s}</option>" for s in [""] + STATUSES)
 
         def _bill_tab_url(name):
             params = {}
-            for k in ("search", "status", "firm", "fy", "kind"):
+            for k in ("search", "status", "firm", "fy", "kind", "not_approved"):
                 v = qs.get(k, [""])[0]
                 if v:
                     params[k] = v
@@ -1064,12 +1113,13 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
                             f"<span class='muted'>({len(rows)} bill(s))</span></p>")
         else:
             summary_html = ""
-        upload_form = """<form method="post" action="/upload-bill" enctype="multipart/form-data"><p><input type="file" name="bill_pdf" accept=".pdf,application/pdf" required> <button>Upload a bill PDF</button> <span class="muted">Upload one of our proforma invoice PDFs and the bill form will be filled in for you to check.</span></p></form>"""
+        upload_form = """<form method="post" action="/upload-bill" enctype="multipart/form-data"><p><input type="file" name="bill_pdf" accept=".pdf,application/pdf" required> <button>Upload a bill PDF</button> <span class="muted">Upload a bill PDF — ours or any other — and the bill form will be filled in as far as it can be read, for you to check and complete.</span></p></form>"""
         body = upload_form + add_bill_form_html(clients, firms) + f"""<form method="get"><input name="search" placeholder="Search bill, client or heading" value="{esc(qs.get("search", [""])[0])}">
 <select name="status" onchange="this.form.submit()">{filt}</select>
 <select name="firm" onchange="this.form.submit()"><option value="">All firms</option>{firm_opts}</select>
 <select name="fy" onchange="this.form.submit()"><option value="">All fiscal years</option>{fy_opts}</select>
-<select name="kind" onchange="this.form.submit()"><option value="">All kinds</option><option {'selected' if qs.get("kind", [""])[0] == 'Final' else ''}>Final</option><option {'selected' if qs.get("kind", [""])[0] == 'Pro forma' else ''}>Pro forma</option></select> <button>Search</button></form>
+<select name="kind" onchange="this.form.submit()"><option value="">All kinds</option><option {'selected' if qs.get("kind", [""])[0] == 'Final' else ''}>Final</option><option {'selected' if qs.get("kind", [""])[0] == 'Pro forma' else ''}>Pro forma</option></select>
+<select name="not_approved" onchange="this.form.submit()"><option value="">All bills</option><option value="1" {'selected' if qs.get("not_approved", [""])[0] == '1' else ''}>Not approved only</option></select> <button>Search</button></form>
 {tabs_html}
 {summary_html}
 <table><tr><th>Bill no.</th><th>Client</th><th>Kind</th><th>Heading</th><th>Period</th><th>Fiscal year</th><th>Date</th>{"<th style=\"text-align:right\">Total</th>" if u[1] == "admin" else ""}{"<th style='text-align:right'>Paid</th><th style='text-align:right'>TDS</th><th style='text-align:right'>Balance due</th>" if view else ""}<th>Status</th><th>Created by</th><th>Issued by</th>{"<th>Put in</th>" if u[1] == "admin" else ""}<th></th></tr>{tr}</table>
@@ -1080,13 +1130,15 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         self.send_html(page("Bills", u, body))
 
     def handle_upload_bill(self, u):
-        """POST /upload-bill: read one proforma invoice PDF and show the
-        Add Bill form pre-filled from it. The file is never stored. Saving
-        still goes through the normal POST /bills, so its duplicate check,
+        """POST /upload-bill: read one bill PDF and show the Add Bill form
+        pre-filled from it. Any readable PDF is accepted — our own
+        proformas are parsed in full; other bills (including scanned,
+        image-only PDFs with no text layer) open the form pre-filled as
+        far as possible, with the client name guessed from the file
+        name, for the user to complete. Only non-PDF files and files
+        over 5 MB are rejected. The file is never stored. Saving still
+        goes through the normal POST /bills, so its duplicate check,
         numbering and totals logic apply untouched."""
-        if PdfReader is None:
-            return self.send_html(page("Upload a bill PDF", u,
-                "<p class='red'>PDF reading is not available on this server yet — the pypdf library is missing.</p><p><a href='/bills'>Back to Bills</a></p>"), 500)
         ctype = self.headers.get("Content-Type", "")
         if not ctype.startswith("multipart/form-data"):
             return self.send_html(page("Upload a bill PDF", u,
@@ -1119,11 +1171,12 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
                 "<p class='red'>That file is over 5 MB. Upload a smaller PDF.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
         if not filename.lower().endswith(".pdf") or data[:5] != b"%PDF-":
             return self.send_html(page("Upload a bill PDF", u,
-                "<p class='red'>Only PDF files can be uploaded. Photos and scans cannot be read yet.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
+                "<p class='red'>Only PDF files can be uploaded.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
         parsed = parse_proforma_pdf(data)
-        if parsed["invoice_no"] is None and parsed["amount"] is None:
-            return self.send_html(page("Upload a bill PDF", u,
-                "<p class='red'>This does not look like one of our proforma invoices — no invoice number or amount was found. Check the file and try again.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
+        # A bill that is not one of our proformas (or a scanned,
+        # image-only PDF) is never rejected: the form opens pre-filled
+        # as far as possible and the user completes the rest.
+        unread = parsed["invoice_no"] is None and parsed["amount"] is None
         con = db()
         clients = con.execute("SELECT * FROM clients WHERE active=1 ORDER BY name").fetchall()
         if u[1] != "admin":
@@ -1136,6 +1189,16 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         new_client_note = ""
         new_client_name = ""
         new_client_gstin = ""
+        if client_id is None and not parsed["billed_name"]:
+            # Nothing readable in the PDF: guess the client from the
+            # file name and match that against the tracker.
+            guessed = client_name_from_filename(filename)
+            if guessed:
+                matched = find_client(con, None, guessed)
+                if matched:
+                    client_id = matched["id"]
+                else:
+                    parsed["billed_name"] = guessed
         if client_id is None:
             if parsed["billed_name"]:
                 # Not in the tracker yet: offer to add the company
@@ -1150,16 +1213,21 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             else:
                 warnings.append("The billed client could not be matched to the tracker — pick the client below, or add the client first.")
         con.close()
-        due_date = ""
-        if parsed["bill_date"]:
-            try:
-                due_date = (date.fromisoformat(parsed["bill_date"]) + timedelta(days=30)).isoformat()
-            except ValueError:
-                pass
-        else:
-            warnings.append("Bill date was not found on the invoice — fill it in below.")
-        if not parsed["fy"]:
-            warnings.append("Financial year was not found on the invoice — fill in the period below.")
+        today = now_ist().date()
+        if unread:
+            warnings = ["We could not read details from this PDF — please fill in the amount and details yourself."]
+        bill_date = parsed["bill_date"] or today.isoformat()
+        try:
+            due_date = (date.fromisoformat(bill_date) + timedelta(days=30)).isoformat()
+        except ValueError:
+            due_date = ""
+        if not parsed["bill_date"] and not unread:
+            warnings.append("Bill date was not found on the invoice — today's date is filled in; change it below if needed.")
+        period = parsed["fy"] or fiscal_year(bill_date)
+        if not parsed["fy"] and not unread:
+            warnings.append("Financial year was not found on the invoice — check the period below.")
+        if parsed["amount"] is None and not unread:
+            warnings.append("Amount was not found on the invoice — fill it in below.")
         if parsed["amount"] is not None and parsed["total_payable"] is not None:
             computed = round(parsed["amount"] * (1 + (parsed["gst_percent"] or 0) / 100), 2)
             if abs(computed - parsed["total_payable"]) > 0.01:
@@ -1169,10 +1237,10 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             "client_unmatched": client_id is None and not new_client_name,
             "new_client_name": new_client_name,
             "new_client_gstin": new_client_gstin,
-            "bill_kind": "Pro forma",
-            "period_label": parsed["fy"] or "",
+            "bill_kind": "Pro forma" if parsed["invoice_no"] else "Final",
+            "period_label": period,
             "heading": _heading_from_matter(parsed["matter"]),
-            "bill_date": parsed["bill_date"] or "",
+            "bill_date": bill_date,
             "due_date": due_date,
             "amount": ("%.2f" % parsed["amount"]) if parsed["amount"] is not None else "",
             "gst_percent": parsed["gst_percent"] if parsed["gst_percent"] is not None else 18,
@@ -1180,10 +1248,14 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             "issued_by": parsed["issuer"] or "",
             "notes": ("SAC " + parsed["sac"]) if parsed["sac"] else "",
         }
-        ref = "<p>Parsed from proforma <b>" + esc(parsed["invoice_no"] or "—") + "</b>"
-        if parsed["issuer"]:
-            ref += " — " + esc(parsed["issuer"])
-        ref += ". Check every field below, then save. The bill number is generated when you save.</p>"
+        if parsed["invoice_no"]:
+            ref = "<p>Parsed from proforma <b>" + esc(parsed["invoice_no"]) + "</b>"
+            if parsed["issuer"]:
+                ref += " — " + esc(parsed["issuer"])
+            ref += ". Check every field below, then save. The bill number is generated when you save.</p>"
+        else:
+            ref = ("<p>Uploaded <b>" + esc(filename) + "</b>. Check every field below, "
+                   "fill in anything missing, then save. The bill number is generated when you save.</p>")
         warn_html = "".join(f"<p class='red'>{esc(w)}</p>" for w in warnings)
         body = ref + new_client_note + warn_html + add_bill_form_html(clients, firms, vals) + "<p><a href='/bills'>Back to Bills</a></p>"
         return self.send_html(page("Add bill from uploaded PDF", u, body))
@@ -1227,21 +1299,21 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         balance = r["total"] - paid - tds
         _pay_rows = "".join(f"<tr><td>{esc(py['pay_date']) or '-'}</td><td class='amt'>&#8377;{py['amount']:,.2f}</td>"
             f"<td class='amt'>&#8377;{(py['tds_amount'] or 0):,.2f}</td>"
-            f"<td>{esc(py['mode']) or ''}</td><td>{esc(py['note']) or ''}</td><td>{esc(py['recorded_by']) or ''}</td>"
+            f"<td>{esc(py['mode']) or ''}</td><td>{('Paid by: ' + esc(py['paid_by'])) if py['paid_by'] else ''}</td><td>{esc(py['note']) or ''}</td><td>{esc(py['recorded_by']) or ''}</td>"
             f"<td>{'Final settlement' if py['final_settlement'] else ''}</td></tr>" for py in _pays)
         _pay_sum = sum(py["amount"] for py in _pays)
         if paid > _pay_sum + 0.01:
-            _pay_rows += f"<tr><td>-</td><td class='amt'>&#8377;{paid - _pay_sum:,.2f}</td><td class='amt'>&#8377;0.00</td><td colspan='4' class='muted'>Earlier payments (before payment history tracking)</td></tr>"
+            _pay_rows += f"<tr><td>-</td><td class='amt'>&#8377;{paid - _pay_sum:,.2f}</td><td class='amt'>&#8377;0.00</td><td colspan='5' class='muted'>Earlier payments (before payment history tracking)</td></tr>"
         _gst_rate = r["gst_percent"] or 0
         _pay_table = f"""<div class="card"><b>Payment history</b>
-<table><tr><th>Date</th><th style="text-align:right">Amount</th><th style="text-align:right">TDS</th><th>Mode</th><th>Note</th><th>Recorded by</th><th></th></tr>{_pay_rows if _pay_rows else '<tr><td colspan="7" class="muted">No payments recorded yet.</td></tr>'}</table>
+<table><tr><th>Date</th><th style="text-align:right">Amount</th><th style="text-align:right">TDS</th><th>Mode</th><th>Paid by</th><th>Note</th><th>Recorded by</th><th></th></tr>{_pay_rows if _pay_rows else '<tr><td colspan="8" class="muted">No payments recorded yet.</td></tr>'}</table>
 <p class="muted">GST portion of a payment (at { _gst_rate:.0f}%): amount x {_gst_rate:.0f} / (100 + {_gst_rate:.0f}). For a part payment, that is the part-bill GST for that payment. TDS is tax the client deducted — it is not money received.</p></div>"""
         if u[1] != "admin":
-            self.send_html(page(f"Invoice {r['bill_no']}", u, f"""<div class="card"><div class="invoice-head"><div>
+            self.send_html(page(f"Invoice {r['bill_no']}", u, f"""<div class="card{' not-approved' if is_not_approved(r) else ''}"><div class="invoice-head"><div>
 <h2>Invoice {esc(r['bill_no'])}</h2><p><b>{esc(r['heading'] or '')}</b></p><p class="muted">Period: {esc(r['period_label'])} | Fiscal year: {fiscal_year(r['bill_date'])} | Kind: {esc(r['bill_kind'] or 'Final')}</p>
 {'<p class="muted"><b>PRO FORMA BILL</b> — not a final tax invoice. Convert it to a final bill when the amount is agreed.</p>' if (r['bill_kind'] or '') == 'Pro forma' else ''}
 {'<p class="muted"><b>Settled</b> — paid &#8377;' + format(paid, ',.2f') + ', balance &#8377;' + format(balance, ',.2f') + ' accepted as final settlement, not outstanding.</p>' if r['status'] == 'Settled' else ''}</div>
-<div class="invoice-meta"><div>{badge(r['status'])}</div><div>Bill date: {esc(r['bill_date'])}</div>
+<div class="invoice-meta"><div>{badge(r['status'])}{not_approved_badge(r)}</div><div>Bill date: {esc(r['bill_date'])}</div>
 <div>Due date: {esc(r['due_date']) or '-'}</div><div>Put in: {fmt_ts(r['created_at'])}</div></div></div>
 <p><b>Issued by:</b> {esc(r['issued_by'] or '')}<br><b>Bill to:</b> {esc(r['cname'])}<br>{esc(r['cgstin'])}<br>{esc(r['ccontact'])} {esc(r['cemail'])}<br>Office: {esc(r['coffice'])}</p>
 <table><tr><th>Description</th><th style="text-align:right">Amount</th></tr>
@@ -1256,6 +1328,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 {'<tr><td>Settled / written off</td><td class="amt">&#8377;' + format(balance, ',.2f') + '</td></tr>' if r['status'] == 'Settled' else ''}</table>
 {_pay_table}
 <p><button onclick="window.print()">Print / Save as PDF</button></p>
+<form method="post" action="/bill-not-approved"><input type="hidden" name="bill_id" value="{bill_id}"><input type="hidden" name="not_approved" value="{'0' if is_not_approved(r) else '1'}"><button>{'Remove not approved mark' if is_not_approved(r) else 'Mark as not approved (GST charged, paid in cash without GST)'}</button></form>
 {'<form method="post" action="/delete-bill" onsubmit="return confirm(\'Delete this bill? This cannot be undone.\')"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Delete bill</button></form>'}
 {'<form method="post" action="/convert-final"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Convert to final bill</button></form>' if (r['bill_kind'] or '') == 'Pro forma' else ''}
 {'<p class="muted">Balance billed separately as bill id ' + str(r['balance_bill_id']) + ' — this bill\'s remaining balance is tracked there, not here.</p>' if r['balance_bill_id'] else ''}
@@ -1267,16 +1340,17 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <label style="display:block">TDS deducted by client (₹)<br><input name="tds_amount" type="number" step="0.01" min="0" value="0" placeholder="TDS deducted by client"></label>
 <input name="pay_date" type="date">
 <select name="mode"><option>Bank transfer</option><option>Cash</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
+<label style="display:block">Paid by (if a different person/company paid)<br><input name="paid_by" placeholder="Name of person/company who actually paid"></label>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
 <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
 <button>Record payment</button></form>
 <p class="muted">TDS deducted by the client is tax they withheld, not money received — it reduces the balance due but does not count as paid. Recording the full balance (received + TDS) marks the bill Paid; a part payment marks it Part-paid.</p></div>"""))
             return
-        body = f"""<div class="card"><div class="invoice-head"><div>
+        body = f"""<div class="card{' not-approved' if is_not_approved(r) else ''}"><div class="invoice-head"><div>
 <h2>Invoice {esc(r['bill_no'])}</h2><p><b>{esc(r['heading'] or '')}</b></p><p class="muted">Period: {esc(r['period_label'])} | Fiscal year: {fiscal_year(r['bill_date'])} | Kind: {esc(r['bill_kind'] or 'Final')}</p>
 {'<p class="muted"><b>PRO FORMA BILL</b> — not a final tax invoice. Convert it to a final bill when the amount is agreed.</p>' if (r['bill_kind'] or '') == 'Pro forma' else ''}
 {'<p class="muted"><b>Settled</b> — paid &#8377;' + format(paid, ',.2f') + ', balance &#8377;' + format(balance, ',.2f') + ' accepted as final settlement, not outstanding.</p>' if r['status'] == 'Settled' else ''}</div>
-<div class="invoice-meta"><div>{badge(r['status'])}</div><div>Bill date: {esc(r['bill_date'])}</div>
+<div class="invoice-meta"><div>{badge(r['status'])}{not_approved_badge(r)}</div><div>Bill date: {esc(r['bill_date'])}</div>
 <div>Due date: {esc(r['due_date']) or '-'}</div><div>Put in: {fmt_ts(r['created_at'])}</div></div></div>
 <p><b>Issued by:</b> {esc(r['issued_by'] or '')}<br><b>Bill to:</b> {esc(r['cname'])}<br>{esc(r['cgstin'])}<br>{esc(r['ccontact'])} {esc(r['cemail'])}<br>Office: {esc(r['coffice'])}</p>
 <table><tr><th>Description</th><th style="text-align:right">Amount</th></tr>
@@ -1291,6 +1365,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 {'<tr><td>Settled / written off</td><td class="amt">&#8377;' + format(balance, ',.2f') + '</td></tr>' if r['status'] == 'Settled' else ''}</table>
 {_pay_table}
 <p><button onclick="window.print()">Print / Save as PDF</button></p>
+<form method="post" action="/bill-not-approved"><input type="hidden" name="bill_id" value="{bill_id}"><input type="hidden" name="not_approved" value="{'0' if is_not_approved(r) else '1'}"><button>{'Remove not approved mark' if is_not_approved(r) else 'Mark as not approved (GST charged, paid in cash without GST)'}</button></form>
 {'<form method="post" action="/delete-bill" onsubmit="return confirm(\'Delete this bill? Its payment history is also removed. This cannot be undone.\')"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Delete bill (admin only)</button></form>' if u[1] == 'admin' else ''}
 {'<form method="post" action="/convert-final"><input type="hidden" name="bill_id" value="' + str(bill_id) + '"><button>Convert to final bill</button></form>' if (r['bill_kind'] or '') == 'Pro forma' else ''}
 {'<p class="muted">Balance billed separately as bill id ' + str(r['balance_bill_id']) + ' — this bill\'s remaining balance is tracked there, not here.</p>' if r['balance_bill_id'] else ''}
@@ -1301,6 +1376,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <label style="display:block">TDS deducted by client (₹)<br><input name="tds_amount" type="number" step="0.01" min="0" value="0" placeholder="TDS deducted by client"></label>
 <input name="pay_date" type="date">
 <select name="mode"><option>Bank transfer</option><option>Cash</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
+<label style="display:block">Paid by (if a different person/company paid)<br><input name="paid_by" placeholder="Name of person/company who actually paid"></label>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
 <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
 <button>Record payment</button></form>
@@ -1324,9 +1400,9 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         billed, paid, tds = _tot["billed"], _tot["paid"], _tot["tds"]
         settled_writeoff, outstanding = _tot["writeoff"], _tot["outstanding"]
         draft_total = sum(b["total"] for b in bills if (b["status"] or "") == "Draft")
-        tr = "".join(f"<tr><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['heading'] or '')}</td><td>{esc(b['period_label'])}</td><td>{fiscal_year(b['bill_date'])}</td>"
+        tr = "".join(f"<tr{row_class(b)}><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['heading'] or '')}</td><td>{esc(b['period_label'])}</td><td>{fiscal_year(b['bill_date'])}</td>"
                      f"<td>{esc(b['bill_date'])}</td><td class='amt'>&#8377;{b['total']:,.2f}</td>"
-                     f"<td class='amt'>&#8377;{(b['amount_paid'] or 0):,.2f}</td><td>{badge(b['status'])}</td>"
+                     f"<td class='amt'>&#8377;{(b['amount_paid'] or 0):,.2f}</td><td>{badge(b['status'])}{not_approved_badge(b)}</td>"
                      f"<td>{esc(b['issued_by'] or '')}</td><td>{fmt_ts(b['created_at'])}</td></tr>" for b in bills)
         scope = "Your bills for this client only." if u[1] != "admin" else "All bills for this client."
         edit = f"<a href='/edit-client/{cid}'>Edit client</a>" if u[1] == "admin" or c["created_by"] == u[0] else ""
@@ -1390,6 +1466,7 @@ Bill: <b>{esc(r['bill_no'])}</b> — {esc(r['cname'])}<br>
 {f'<input name="created_by" value="{esc(r["created_by"] or "")}" placeholder="Created by (admin: reassign to another username)">' if u[1] == 'admin' else ''}
 <input name="issued_by" value="{esc(r['issued_by'] or '')}" placeholder="Issued by (firm name)">
 <input name="notes" value="{esc(r['notes'])}" placeholder="Notes">
+<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="not_approved" value="1"{' checked' if is_not_approved(r) else ''}> Not approved (GST charged, but paid in cash without GST)</label>
 <button>Save bill</button></p></form>
 <p class="muted">Changing the amount recalculates the total with the GST % above.</p>"""
         self.send_html(page("Edit bill", u, body))
@@ -1437,15 +1514,16 @@ Staff cannot change their own password — only an admin can, from this page.</p
         import csv, io
         con = db()
         rows = con.execute("""SELECT b.bill_no, c.name, b.period_label, b.bill_date,
-            b.due_date, b.amount, b.gst_percent, b.total, b.status, b.notes, b.issued_by, b.heading, b.bill_date
+            b.due_date, b.amount, b.gst_percent, b.total, b.status, b.notes, b.issued_by, b.heading, b.bill_date, b.not_approved
             FROM bills b JOIN clients c ON c.id=b.client_id ORDER BY b.id""").fetchall()
         con.close()
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["Bill no", "Client", "Period", "Fiscal year", "Date", "Due", "Amount", "GST %", "Total", "Status", "Notes", "Issued by", "Heading"])
-        rows = [dict(r, _fy=fiscal_year(r["bill_date"])) for r in rows]
+        w.writerow(["Bill no", "Client", "Period", "Fiscal year", "Date", "Due", "Amount", "GST %", "Total", "Status", "Notes", "Issued by", "Heading", "Not approved"])
+        rows = [dict(r, _fy=fiscal_year(r["bill_date"]),
+                     _na="Yes" if is_not_approved(r) else "") for r in rows]
         cols = ["bill_no", "name", "period_label", "_fy", "bill_date", "due_date",
-                "amount", "gst_percent", "total", "status", "notes", "issued_by", "heading"]
+                "amount", "gst_percent", "total", "status", "notes", "issued_by", "heading", "_na"]
         w.writerows([[r[c] for c in cols] for r in rows])
         data = buf.getvalue().encode()
         self.send_response(200)
@@ -1473,18 +1551,19 @@ Staff cannot change their own password — only an admin can, from this page.</p
             for col in ws.columns:
                 ws.column_dimensions[col[0].column_letter].width = 18
         bills = con.execute("""SELECT b.id, b.bill_no, c.name, b.period_label, b.bill_date, b.due_date,
-            b.amount, b.gst_percent, b.total, b.amount_paid, b.status, b.notes, b.created_by, b.issued_by, b.heading
+            b.amount, b.gst_percent, b.total, b.amount_paid, b.status, b.notes, b.created_by, b.issued_by, b.heading, b.not_approved
             FROM bills b JOIN clients c ON c.id=b.client_id ORDER BY b.id""").fetchall()
         clients = con.execute("SELECT * FROM clients ORDER BY name").fetchall()
         activity = con.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 500").fetchall()
-        pays = con.execute("""SELECT b.bill_no, c.name, p.pay_date, p.amount, p.tds_amount, p.mode, p.note, p.recorded_by, p.final_settlement
+        pays = con.execute("""SELECT b.bill_no, c.name, p.pay_date, p.amount, p.tds_amount, p.mode, p.paid_by, p.note, p.recorded_by, p.final_settlement
             FROM payments p JOIN bills b ON b.id=p.bill_id JOIN clients c ON c.id=b.client_id ORDER BY p.id""").fetchall()
         _cash = cash_by_bill(con)
         _tds = tds_by_bill(con)
         con.close()
-        bills = [dict(b, _fy=fiscal_year(b["bill_date"])) for b in bills]
-        sheet("Bills", ["Bill no", "Client", "Period", "Fiscal year", "Date", "Due", "Amount", "GST %", "Total", "Paid", "Status", "Notes", "Created by", "Issued by", "Heading"],
-              bills, ["bill_no", "name", "period_label", "_fy", "bill_date", "due_date", "amount", "gst_percent", "total", "amount_paid", "status", "notes", "created_by", "issued_by", "heading"])
+        bills = [dict(b, _fy=fiscal_year(b["bill_date"]),
+                      _na="Yes" if is_not_approved(b) else "") for b in bills]
+        sheet("Bills", ["Bill no", "Client", "Period", "Fiscal year", "Date", "Due", "Amount", "GST %", "Total", "Paid", "Status", "Notes", "Created by", "Issued by", "Heading", "Not approved"],
+              bills, ["bill_no", "name", "period_label", "_fy", "bill_date", "due_date", "amount", "gst_percent", "total", "amount_paid", "status", "notes", "created_by", "issued_by", "heading", "_na"])
         _tot = billing_totals(bills, _cash, _tds)
         _draft = sum(b["total"] for b in bills if (b["status"] or "") == "Draft")
         sheet("Summary", ["Figure", "Amount"], [
@@ -1494,9 +1573,10 @@ Staff cannot change their own password — only an admin can, from this page.</p
             {"f": "Settled / written off", "a": _tot["writeoff"]},
             {"f": "Outstanding", "a": _tot["outstanding"]},
             {"f": "Draft bills (not counted above)", "a": _draft},
+            {"f": "Not approved (GST charged, paid in cash without GST)", "a": not_approved_total(bills)},
         ], ["f", "a"])
-        sheet("Payments", ["Bill no", "Client", "Date", "Amount", "TDS", "Mode", "Note", "Recorded by", "Final settlement"],
-              pays, ["bill_no", "name", "pay_date", "amount", "tds_amount", "mode", "note", "recorded_by", "final_settlement"])
+        sheet("Payments", ["Bill no", "Client", "Date", "Amount", "TDS", "Mode", "Paid by", "Note", "Recorded by", "Final settlement"],
+              pays, ["bill_no", "name", "pay_date", "amount", "tds_amount", "mode", "paid_by", "note", "recorded_by", "final_settlement"])
         sheet("Clients", ["Client", "GSTIN", "Contact", "Phone", "Email", "Office", "Cycle", "Fee", "Active", "Created by"],
               clients, ["name", "gstin", "contact", "phone", "email", "office", "cycle", "fee", "active", "created_by"])
         sheet("Activity", ["When", "Staff", "Action", "Detail"],
@@ -1588,12 +1668,13 @@ Staff cannot change their own password — only an admin can, from this page.</p
                 else:
                     status = "Paid" if new_paid + new_tds >= r["total"] - 0.01 else "Part-paid"
                 con.execute("UPDATE bills SET amount_paid=?, status=? WHERE id=?", (new_paid, status, int(f["bill_id"])))
-                con.execute("""INSERT INTO payments (bill_id, pay_date, amount, mode, note, recorded_by, created_at, final_settlement, tds_amount)
-                    VALUES (?,?,?,?,?,?,?,?,?)""",
+                _paid_by = (f.get("paid_by") or "").strip()
+                con.execute("""INSERT INTO payments (bill_id, pay_date, amount, mode, note, recorded_by, created_at, final_settlement, tds_amount, paid_by)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
                     (int(f["bill_id"]), f.get("pay_date") or now_ist().strftime("%Y-%m-%d"), amt,
                      f.get("mode", ""), f.get("note", ""), u[0], now_ist().strftime("%Y-%m-%d %H:%M"),
-                     1 if f.get("final_settlement") else 0, tds))
-                log_action(con, u[0], "Recorded payment", f"Bill id {f['bill_id']}: Rs {amt:,.2f} received" + (f" + Rs {tds:,.2f} TDS deducted" if tds else "") + f" -> {status}" + (" (final settlement, balance Rs " + format(r["total"] - new_paid - new_tds, ",.2f") + " accepted)" if status == "Settled" else ""))
+                     1 if f.get("final_settlement") else 0, tds, _paid_by))
+                log_action(con, u[0], "Recorded payment", f"Bill id {f['bill_id']}: Rs {amt:,.2f} received" + (f" (paid by {_paid_by})" if _paid_by else "") + (f" + Rs {tds:,.2f} TDS deducted" if tds else "") + f" -> {status}" + (" (final settlement, balance Rs " + format(r["total"] - new_paid - new_tds, ",.2f") + " accepted)" if status == "Settled" else ""))
                 con.commit()
             con.close()
             return self.redirect(f"/bills/{f['bill_id']}")
@@ -1650,18 +1731,32 @@ Staff cannot change their own password — only an admin can, from this page.</p
                 amt = round(balance - gst_amt, 2)
                 new_no = next_bill_no(con, bill["bill_kind"] or "Final", bill["issued_by"] or "")
                 cur = con.execute("""INSERT INTO bills (bill_no, client_id, period_label, bill_date, due_date,
-                    amount, gst_percent, total, status, notes, created_by, issued_by, created_at, bill_kind, heading)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    amount, gst_percent, total, status, notes, created_by, issued_by, created_at, bill_kind, heading, not_approved)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (new_no, bill["client_id"], bill["period_label"], f.get("bill_date") or now_ist().strftime("%Y-%m-%d"),
                      bill["due_date"], amt, gst, balance, "Draft",
                      f"Balance bill for {bill['bill_no']} (part payment Rs {bill['amount_paid']:,.2f} received" + (f", TDS Rs {_tds_total:,.2f} deducted" if _tds_total else "") + f", balance Rs {balance:,.2f})",
                      u[0], bill["issued_by"] or "", now_ist().strftime("%Y-%m-%d %H:%M"), bill["bill_kind"] or "Final",
-                     (("Balance — " + bill["heading"]) if bill["heading"] else "Balance bill")))
+                     (("Balance — " + bill["heading"]) if bill["heading"] else "Balance bill"),
+                     1 if is_not_approved(bill) else 0))
                 new_id = cur.lastrowid if hasattr(cur, "lastrowid") else con.execute("SELECT id FROM bills WHERE bill_no=?", (new_no,)).fetchone()["id"]
                 con.execute("UPDATE bills SET status='Balance billed', balance_bill_id=? WHERE id=?", (new_id, bill["id"]))
                 log_action(con, u[0], "Raised balance bill", f"{bill['bill_no']} -> {new_no} for balance Rs {balance:,.2f}")
                 con.commit(); con.close()
                 return self.redirect(f"/bills/{new_id}")
+            if path == "/bill-not-approved":
+                _b = con.execute("SELECT * FROM bills WHERE id=?", (int(f["bill_id"]),)).fetchone()
+                if not _b:
+                    con.close()
+                    return self.send_html(page("Bill not found", u, "<p>No such bill.</p>"), 404)
+                if u[1] != "admin" and _b["created_by"] != u[0]:
+                    con.close()
+                    return self.send_html(page("Not approved", u, "<p>You can only mark bills you put in.</p>"), 403)
+                _na = 1 if f.get("not_approved") == "1" else 0
+                con.execute("UPDATE bills SET not_approved=? WHERE id=?", (_na, int(f["bill_id"])))
+                log_action(con, u[0], "Marked bill not approved" if _na else "Removed not approved mark", _b["bill_no"])
+                con.commit(); con.close()
+                return self.redirect(f"/bills/{f['bill_id']}")
             if path == "/delete-bill":
                 _b = con.execute("SELECT * FROM bills WHERE id=?", (int(f["bill_id"]),)).fetchone()
                 if not _b:
@@ -1727,10 +1822,11 @@ Staff cannot change their own password — only an admin can, from this page.</p
                         return self.send_html(page("Edit bill", u, "<p>You can only edit bills you put in.</p>"), 403)
                 amt = float(f["amount"]); gst = float(f.get("gst_percent") or 18)
                 con.execute("""UPDATE bills SET period_label=?, bill_date=?, due_date=?, amount=?, gst_percent=?,
-                    total=?, status=?, notes=?, issued_by=?, bill_kind=?, heading=? WHERE id=?""",
+                    total=?, status=?, notes=?, issued_by=?, bill_kind=?, heading=?, not_approved=? WHERE id=?""",
                     (f["period_label"], f["bill_date"], f.get("due_date") or None, amt, gst,
                      round(amt * (1 + gst / 100), 2), f.get("status", "Sent"), f.get("notes", ""),
-                     f.get("issued_by", ""), f.get("bill_kind", "Final"), f.get("heading", ""), int(f["id"])))
+                     f.get("issued_by", ""), f.get("bill_kind", "Final"), f.get("heading", ""),
+                     1 if f.get("not_approved") else 0, int(f["id"])))
                 if u[1] == "admin" and f.get("created_by"):
                     con.execute("UPDATE bills SET created_by=? WHERE id=?", (f["created_by"], int(f["id"])))
                 log_action(con, u[0], "Edited bill", f"Bill id {f['id']}")
@@ -1815,12 +1911,13 @@ Staff cannot change their own password — only an admin can, from this page.</p
                     return self.send_html(page("Duplicate bill", u, f"<p>A bill already exists for this client, period, kind and heading: <b>{esc(_dup['bill_no'])}</b>. Change the heading or period, or edit that bill instead.</p><p><a href='/bills'>Back to Bills</a></p>"), 400)
                 amt = float(f["amount"]); gst = float(f.get("gst_percent") or 18)
                 con.execute("""INSERT INTO bills (bill_no, client_id, period_label, bill_date, due_date,
-                    amount, gst_percent, total, status, notes, created_by, issued_by, created_at, bill_kind, heading)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    amount, gst_percent, total, status, notes, created_by, issued_by, created_at, bill_kind, heading, not_approved)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (next_bill_no(con, f.get("bill_kind", "Final"), f.get("issued_by", "")), int(f["client_id"]), f["period_label"], f["bill_date"],
                      f.get("due_date") or None, amt, gst, round(amt * (1 + gst / 100), 2),
                      f.get("status", "Sent"), f.get("notes", ""), u[0], f.get("issued_by", ""),
-                     now_ist().strftime("%Y-%m-%d %H:%M"), f.get("bill_kind", "Final"), f.get("heading", "")))
+                     now_ist().strftime("%Y-%m-%d %H:%M"), f.get("bill_kind", "Final"), f.get("heading", ""),
+                     1 if f.get("not_approved") else 0))
                 if f.get("remember_fee"):
                     con.execute("UPDATE clients SET fee=? WHERE id=?", (amt, int(f["client_id"])))
                 log_action(con, u[0], "Added bill", f"{f['period_label']} for client id {f['client_id']}")
