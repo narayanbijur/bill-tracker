@@ -18,11 +18,15 @@ directly to the public internet without HTTPS in front of it.
 import email
 import hashlib
 import html
+import importlib.util
 import io
+import json
 import os
 import secrets
 import sqlite3
 import re
+import subprocess
+import sys
 import urllib.parse
 from datetime import date, timedelta
 from email import policy as email_policy
@@ -388,10 +392,15 @@ def find_client(con, gstin, name_block):
                 return c
     if name_block:
         norm_block = _norm_name(name_block)
+        # OCR of a scanned bill can drop the spaces in a company name
+        # ("PALZCARGOLOGISTICSPRIVATELIMITED"), so also match with all
+        # spaces removed.
+        nospace_block = norm_block.replace(" ", "")
         best = None
         for c in clients:
             n = _norm_name(c["name"])
-            if n and (n in norm_block or norm_block.startswith(n)):
+            if n and (n in norm_block or norm_block.startswith(n)
+                      or n.replace(" ", "") in nospace_block):
                 if best is None or len(n) > len(_norm_name(best["name"])):
                     best = c
         return best
@@ -409,50 +418,173 @@ def _heading_from_matter(matter):
     return matter
 
 
-def parse_proforma_pdf(data):
-    """Parse one of the firm's own proforma invoice PDFs.
+# --- OCR for scanned / image-only bill PDFs ---------------------------
+# A scanned bill (e.g. made with a phone scanner app) is a picture
+# inside a PDF: it has no text layer, so the parser below finds
+# nothing. When that happens the first pages are rendered and read
+# with RapidOCR (local, no outside service, no API key), and the OCR
+# text goes through the same parser. OCR runs in a child process so
+# its memory (a few hundred MB) is freed afterwards and a crash or
+# timeout there can never take the tracker down — the upload then
+# falls back to the manual-fill form as before. The file is never
+# stored. Set BILL_TRACKER_OCR=0 to switch OCR off.
+_OCR_TIMEOUT_SECONDS = 55
+_OCR_PAGE_WIDTH = 1000  # px; wider reads slightly better but uses
+# much more memory — 1000 keeps peak use within Render free's 512 MB.
 
-    Returns a dict of fields (missing values are None) plus a 'warnings' list.
-    Never raises on bad input: an unreadable file returns an empty result
-    with a warning explaining why. Only the fixed proforma format is
-    understood; photos and scans have no text layer and cannot be read.
-    """
+_OCR_SCRIPT = r"""
+import io
+import json
+import sys
+
+data = sys.stdin.buffer.read()
+import fitz
+import numpy as np
+from rapidocr import RapidOCR
+
+doc = fitz.open(stream=data, filetype="pdf")
+engine = RapidOCR(params={
+    "EngineConfig.onnxruntime.intra_op_num_threads": 1,
+    "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+})
+pages = []
+for page in list(doc)[:2]:
+    zoom = 1000.0 / page.rect.width if page.rect.width else 1.0
+    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+        pix.height, pix.width, pix.n)
+    if pix.n == 4:
+        arr = arr[:, :, :3]
+    elif pix.n == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    result = engine(np.ascontiguousarray(arr), use_cls=False)
+    boxes = []
+    if result.txts:
+        for box, txt in zip(result.boxes, result.txts):
+            xs = [float(p[0]) for p in box]
+            ys = [float(p[1]) for p in box]
+            boxes.append([min(xs), min(ys), max(xs), max(ys), txt])
+    pages.append({"width": pix.width, "boxes": boxes})
+sys.stdout.write(json.dumps(pages))
+"""
+
+
+def ocr_pdf_boxes(data, timeout=_OCR_TIMEOUT_SECONDS):
+    """OCR a PDF's first pages in a child process.
+
+    Returns a list of {"width": px, "boxes": [[x0,y0,x1,y1,text], ...]}
+    per page, or None when OCR is unavailable, switched off, times
+    out, or fails for any reason. Never raises."""
+    if os.environ.get("BILL_TRACKER_OCR") == "0":
+        return None
+    try:
+        if importlib.util.find_spec("rapidocr") is None:
+            return None
+        if importlib.util.find_spec("fitz") is None:
+            return None
+    except Exception:
+        return None
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _OCR_SCRIPT], input=data,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=timeout)
+    except Exception:
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    try:
+        pages = json.loads(proc.stdout.decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if not isinstance(pages, list):
+        return None
+    return pages
+
+
+def ocr_boxes_to_text(pages):
+    """Rebuild reading-order text from OCR boxes.
+
+    Boxes on the same visual row are grouped; a wide horizontal gap
+    (the two columns of our proforma: FROM | BILLED TO) starts a new
+    line, so each column reads top-to-bottom in the text the parser
+    sees, much like the text layer of an unscanned PDF."""
+    lines = []
+    for page in pages or []:
+        width = page.get("width") or _OCR_PAGE_WIDTH
+        boxes = [b for b in page.get("boxes", [])
+                 if len(b) == 5 and str(b[4]).strip()]
+        boxes.sort(key=lambda b: ((b[1] + b[3]) / 2.0, b[0]))
+        rows = []
+        for b in boxes:
+            cy = (b[1] + b[3]) / 2.0
+            tol = max(8.0, 0.6 * (b[3] - b[1]))
+            if rows and abs(cy - rows[-1][0]) <= tol:
+                rows[-1][1].append(b)
+                n = len(rows[-1][1])
+                rows[-1][0] += (cy - rows[-1][0]) / n
+            else:
+                rows.append([cy, [b]])
+        for _, row in rows:
+            row.sort(key=lambda b: b[0])
+            segment = [row[0]]
+            for b in row[1:]:
+                if b[0] - segment[-1][2] > 0.07 * width:
+                    lines.append(" ".join(str(s[4]).strip() for s in segment))
+                    segment = [b]
+                else:
+                    segment.append(b)
+            lines.append(" ".join(str(s[4]).strip() for s in segment))
+    return "\n".join(lines)
+
+
+def _parse_proforma_text(text):
+    """Extract proforma fields from invoice text (text layer or OCR).
+
+    The patterns tolerate OCR spacing quirks — dropped spaces
+    ("4December2026", "CGST@9%", "BILLEDTO") and labels/values on
+    separate lines — while matching the unscanned format as before."""
     out = {"invoice_no": None, "bill_date": None, "fy": None, "issuer": None,
            "billed_block": None, "billed_name": None, "billed_gstin": None, "matter": None, "sac": None,
-           "amount": None, "gst_percent": None, "total_payable": None, "warnings": []}
-    if PdfReader is None:
-        out["warnings"].append("PDF reading is not available on this server yet.")
-        return out
-    try:
-        reader = PdfReader(io.BytesIO(data))
-        text = "\n".join((p.extract_text() or "") for p in reader.pages)
-    except Exception:
-        out["warnings"].append("This file could not be read as a PDF.")
-        return out
-    if not text.strip():
-        out["warnings"].append("No text could be read from this PDF — it may be a scanned image.")
-        return out
-    m = re.search(_spaced("PROFORMA INVOICE NO.") + r"\s*\n\s*(PI/[A-Z]+/\d{4}-\d{2}/\d+)", text)
+           "amount": None, "gst_percent": None, "total_payable": None, "warnings": [], "ocr": False}
+    m = re.search(r"(PI/[A-Z]+/\d{4}-\d{2}/\d+)", text)
     if m:
         out["invoice_no"] = m.group(1)
-    m = re.search(_spaced("DATE") + r"\s*\n\s*(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", text)
+    m = re.search(r"(\d{1,2})\s*(" + "|".join(_MONTHS) + r")\s*(\d{4})", text)
     if m:
         try:
-            out["bill_date"] = date(int(m.group(3)), _MONTHS.index(m.group(2).title()) + 1,
+            out["bill_date"] = date(int(m.group(3)), _MONTHS.index(m.group(2)) + 1,
                                     int(m.group(1))).isoformat()
         except ValueError:
             pass
-    m = re.search(_spaced("FINANCIAL YEAR") + r"\s*\n\s*(\d{4}-\d{2})", text)
+    m = re.search(_spaced("FINANCIAL YEAR") + r".{0,80}?(\d{4}-\d{2})", text, re.S)
     if m:
         out["fy"] = m.group(1)
-    m = re.search(_spaced("FROM") + r"[ \t]*\n\s*(.+)", text)
+    m = re.search(_spaced("FROM") + r"[ \t]*\n(?:[ \t]*" + _spaced("BILLED TO") + r"[ \t]*\n)?[ \t]*(.+)", text)
     if m:
-        out["issuer"] = m.group(1).strip()
-    bto = re.search(_spaced("BILLED TO") + r"\s*\n", text)
+        issuer = m.group(1).strip()
+        # OCR can drop the space: "NMRAssociates" -> "NMR Associates".
+        issuer = re.sub(r"([A-Z]{2,})(Associates)\b", r"\1 \2", issuer)
+        out["issuer"] = issuer
+    bto = re.search(_spaced("BILLED TO") + r"[ \t]*\n", text)
     mat = re.search(_spaced("MATTER") + r"[ \t]*\n", text)
     if bto:
         end = mat.start() if mat and mat.start() > bto.end() else len(text)
         region = text[bto.end():end]
+        # In OCR text the FROM column interleaves with the BILLED TO
+        # column, so the issuer's name can sit at the top of this
+        # region; drop it (and a stray FROM label) before taking the
+        # billed name.
+        region_lines = region.splitlines()
+        while region_lines:
+            first = region_lines[0].strip()
+            if not first or first.upper() == "FROM" or (
+                    out["issuer"] and _norm_name(first).replace(" ", "")
+                    == _norm_name(out["issuer"]).replace(" ", "")):
+                region_lines.pop(0)
+            else:
+                break
+        region = "\n".join(region_lines)
         out["billed_name"] = _billed_name(region)
         # The billed party's GSTIN sits inside this region (as "GSTIN:" or
         # "GSTIN/PAN:"). The issuer's GSTIN is elsewhere (FROM block or
@@ -463,22 +595,71 @@ def parse_proforma_pdf(data):
             region = region[:gm.start()] + region[gm.end():]
         region = re.sub(r"State Name:[^\n]*", "", region)
         out["billed_block"] = " ".join(region.split()) or None
-    m = re.search(_spaced("MATTER") + r"[ \t]*\n\s*(.+)", text)
-    if m:
-        out["matter"] = m.group(1).strip()
-    svc = text.find("DESCRIPTION OF SERVICES")
-    sac_m = re.search(r"(\d{6})\s+([\d,]+\.\d{2})", text[svc:] if svc >= 0 else text)
+    if mat:
+        # The matter is the first line after MATTER that is not one of
+        # the neighbouring column labels (FINANCIAL YEAR / SAC CODE)
+        # or their values, which OCR interleaves on scanned bills.
+        for ln in text[mat.end():].splitlines()[:8]:
+            ln = ln.strip()
+            if not ln:
+                continue
+            if re.fullmatch(r"FINANCIAL\s*YEAR|SAC\s*CODE|\d{4}-\d{2}|\d{6}", ln, re.I):
+                continue
+            out["matter"] = ln
+            break
+    svc = re.search(r"DESCRIPTION\s*OF\s*SERVICES", text)
+    sac_m = re.search(r"(\d{6})\s+([\d,]+\.\d{2})", text[svc.end():] if svc else text)
     if sac_m:
         out["sac"] = sac_m.group(1)
         out["amount"] = _parse_money(sac_m.group(2))
     m = re.search(r"Subtotal\s+([\d,]+\.\d{2})", text)
     if m and out["amount"] is None:
         out["amount"] = _parse_money(m.group(1))
-    has_gst = bool(re.search(r"\b[CS]GST @", text)) or bool(re.search(r"\bIGST @", text))
+    has_gst = bool(re.search(r"[CS]GST\s*@", text)) or bool(re.search(r"IGST\s*@", text))
     out["gst_percent"] = 18 if has_gst else 0
-    m = re.search(r"Total Payable\s+Rs\.\s+([\d,]+\.\d{2})", text)
+    m = re.search(r"Total Payable\s+Rs\.\s*([\d,]+\.\d{2})", text)
     if m:
         out["total_payable"] = _parse_money(m.group(1))
+    return out
+
+
+def parse_proforma_pdf(data):
+    """Parse one of the firm's own proforma invoice PDFs.
+
+    Returns a dict of fields (missing values are None) plus a 'warnings' list.
+    Never raises on bad input: an unreadable file returns an empty result
+    with a warning explaining why. Scanned, image-only PDFs (no text
+    layer) are read with OCR and parsed the same way; 'ocr' is True
+    when the fields came from OCR."""
+    out = {"invoice_no": None, "bill_date": None, "fy": None, "issuer": None,
+           "billed_block": None, "billed_name": None, "billed_gstin": None, "matter": None, "sac": None,
+           "amount": None, "gst_percent": None, "total_payable": None, "warnings": [], "ocr": False}
+    if PdfReader is None:
+        out["warnings"].append("PDF reading is not available on this server yet.")
+        return out
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        text = "\n".join((p.extract_text() or "") for p in reader.pages)
+    except Exception:
+        # Even a PDF pypdf cannot read may render and OCR fine.
+        text = ""
+    if text.strip():
+        parsed = _parse_proforma_text(text)
+        if parsed["invoice_no"] is not None or parsed["amount"] is not None:
+            return parsed
+        out = parsed
+    # No usable text layer: a scanned bill. Read it with OCR and run
+    # the same parser over the recognised text.
+    pages = ocr_pdf_boxes(data)
+    if pages:
+        ocr_text = ocr_boxes_to_text(pages)
+        if ocr_text.strip():
+            parsed = _parse_proforma_text(ocr_text)
+            if parsed["invoice_no"] is not None or parsed["amount"] is not None:
+                parsed["ocr"] = True
+                return parsed
+    if not text.strip():
+        out["warnings"].append("No text could be read from this PDF — it may be a scanned image.")
     return out
 
 
@@ -1204,6 +1385,13 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         new_client_note = ""
         new_client_name = ""
         new_client_gstin = ""
+        if client_id is None and parsed["billed_name"] and " " not in parsed["billed_name"]:
+            # OCR dropped the spaces in the company name; if the file
+            # name spells the same name with spaces, prefer that.
+            guessed = client_name_from_filename(filename)
+            if guessed and (_norm_name(guessed).replace(" ", "")
+                            == _norm_name(parsed["billed_name"]).replace(" ", "")):
+                parsed["billed_name"] = guessed
         if client_id is None and not parsed["billed_name"]:
             # Nothing readable in the PDF: guess the client from the
             # file name and match that against the tracker.
@@ -1231,6 +1419,8 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         today = now_ist().date()
         if unread:
             warnings = ["We could not read details from this PDF — please fill in the amount and details yourself."]
+        elif parsed.get("ocr"):
+            warnings.append("This was a scanned PDF, read automatically — please check every field carefully before saving.")
         bill_date = parsed["bill_date"] or today.isoformat()
         try:
             due_date = (date.fromisoformat(bill_date) + timedelta(days=30)).isoformat()
