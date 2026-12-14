@@ -18,14 +18,12 @@ directly to the public internet without HTTPS in front of it.
 import email
 import hashlib
 import html
-import importlib.util
 import io
 import json
 import os
 import secrets
 import sqlite3
 import re
-import subprocess
 import sys
 import urllib.parse
 from datetime import date, timedelta
@@ -418,128 +416,8 @@ def _heading_from_matter(matter):
     return matter
 
 
-# --- OCR for scanned / image-only bill PDFs ---------------------------
-# A scanned bill (e.g. made with a phone scanner app) is a picture
-# inside a PDF: it has no text layer, so the parser below finds
-# nothing. When that happens the first pages are rendered and read
-# with RapidOCR (local, no outside service, no API key), and the OCR
-# text goes through the same parser. OCR runs in a child process so
-# its memory (a few hundred MB) is freed afterwards and a crash or
-# timeout there can never take the tracker down — the upload then
-# falls back to the manual-fill form as before. The file is never
-# stored. Set BILL_TRACKER_OCR=0 to switch OCR off.
-_OCR_TIMEOUT_SECONDS = 55
-_OCR_PAGE_WIDTH = 1000  # px; wider reads slightly better but uses
-# much more memory — 1000 keeps peak use within Render free's 512 MB.
-
-_OCR_SCRIPT = r"""
-import io
-import json
-import sys
-
-data = sys.stdin.buffer.read()
-import fitz
-import numpy as np
-from rapidocr import RapidOCR
-
-doc = fitz.open(stream=data, filetype="pdf")
-engine = RapidOCR(params={
-    "EngineConfig.onnxruntime.intra_op_num_threads": 1,
-    "EngineConfig.onnxruntime.inter_op_num_threads": 1,
-})
-pages = []
-for page in list(doc)[:2]:
-    zoom = 1000.0 / page.rect.width if page.rect.width else 1.0
-    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
-    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
-        pix.height, pix.width, pix.n)
-    if pix.n == 4:
-        arr = arr[:, :, :3]
-    elif pix.n == 1:
-        arr = np.repeat(arr, 3, axis=2)
-    result = engine(np.ascontiguousarray(arr), use_cls=False)
-    boxes = []
-    if result.txts:
-        for box, txt in zip(result.boxes, result.txts):
-            xs = [float(p[0]) for p in box]
-            ys = [float(p[1]) for p in box]
-            boxes.append([min(xs), min(ys), max(xs), max(ys), txt])
-    pages.append({"width": pix.width, "boxes": boxes})
-sys.stdout.write(json.dumps(pages))
-"""
-
-
-def ocr_pdf_boxes(data, timeout=_OCR_TIMEOUT_SECONDS):
-    """OCR a PDF's first pages in a child process.
-
-    Returns a list of {"width": px, "boxes": [[x0,y0,x1,y1,text], ...]}
-    per page, or None when OCR is unavailable, switched off, times
-    out, or fails for any reason. Never raises."""
-    if os.environ.get("BILL_TRACKER_OCR") == "0":
-        return None
-    try:
-        if importlib.util.find_spec("rapidocr") is None:
-            return None
-        if importlib.util.find_spec("fitz") is None:
-            return None
-    except Exception:
-        return None
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", _OCR_SCRIPT], input=data,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=timeout)
-    except Exception:
-        return None
-    if proc.returncode != 0 or not proc.stdout:
-        return None
-    try:
-        pages = json.loads(proc.stdout.decode("utf-8", "replace"))
-    except Exception:
-        return None
-    if not isinstance(pages, list):
-        return None
-    return pages
-
-
-def ocr_boxes_to_text(pages):
-    """Rebuild reading-order text from OCR boxes.
-
-    Boxes on the same visual row are grouped; a wide horizontal gap
-    (the two columns of our proforma: FROM | BILLED TO) starts a new
-    line, so each column reads top-to-bottom in the text the parser
-    sees, much like the text layer of an unscanned PDF."""
-    lines = []
-    for page in pages or []:
-        width = page.get("width") or _OCR_PAGE_WIDTH
-        boxes = [b for b in page.get("boxes", [])
-                 if len(b) == 5 and str(b[4]).strip()]
-        boxes.sort(key=lambda b: ((b[1] + b[3]) / 2.0, b[0]))
-        rows = []
-        for b in boxes:
-            cy = (b[1] + b[3]) / 2.0
-            tol = max(8.0, 0.6 * (b[3] - b[1]))
-            if rows and abs(cy - rows[-1][0]) <= tol:
-                rows[-1][1].append(b)
-                n = len(rows[-1][1])
-                rows[-1][0] += (cy - rows[-1][0]) / n
-            else:
-                rows.append([cy, [b]])
-        for _, row in rows:
-            row.sort(key=lambda b: b[0])
-            segment = [row[0]]
-            for b in row[1:]:
-                if b[0] - segment[-1][2] > 0.07 * width:
-                    lines.append(" ".join(str(s[4]).strip() for s in segment))
-                    segment = [b]
-                else:
-                    segment.append(b)
-            lines.append(" ".join(str(s[4]).strip() for s in segment))
-    return "\n".join(lines)
-
-
 def _parse_proforma_text(text):
-    """Extract proforma fields from invoice text (text layer or OCR).
+    """Extract proforma fields from invoice text (the PDF text layer).
 
     The patterns tolerate OCR spacing quirks — dropped spaces
     ("4December2026", "CGST@9%", "BILLEDTO") and labels/values on
@@ -629,8 +507,10 @@ def parse_proforma_pdf(data):
     Returns a dict of fields (missing values are None) plus a 'warnings' list.
     Never raises on bad input: an unreadable file returns an empty result
     with a warning explaining why. Scanned, image-only PDFs (no text
-    layer) are read with OCR and parsed the same way; 'ocr' is True
-    when the fields came from OCR."""
+    layer) are NOT read automatically (14 Dec 2026: OCR crashed the
+    live site on Render free and Narayan chose to fill scanned bills
+    himself) — they return empty fields and the upload form asks him
+    to fill in the amount and details."""
     out = {"invoice_no": None, "bill_date": None, "fy": None, "issuer": None,
            "billed_block": None, "billed_name": None, "billed_gstin": None, "matter": None, "sac": None,
            "amount": None, "gst_percent": None, "total_payable": None, "warnings": [], "ocr": False}
@@ -639,25 +519,14 @@ def parse_proforma_pdf(data):
         return out
     try:
         reader = PdfReader(io.BytesIO(data))
-        text = "\n".join((p.extract_text() or "") for p in reader.pages)
+        text = "\n".join((pg.extract_text() or "") for pg in reader.pages)
     except Exception:
-        # Even a PDF pypdf cannot read may render and OCR fine.
         text = ""
     if text.strip():
         parsed = _parse_proforma_text(text)
         if parsed["invoice_no"] is not None or parsed["amount"] is not None:
             return parsed
         out = parsed
-    # No usable text layer: a scanned bill. Read it with OCR and run
-    # the same parser over the recognised text.
-    pages = ocr_pdf_boxes(data)
-    if pages:
-        ocr_text = ocr_boxes_to_text(pages)
-        if ocr_text.strip():
-            parsed = _parse_proforma_text(ocr_text)
-            if parsed["invoice_no"] is not None or parsed["amount"] is not None:
-                parsed["ocr"] = True
-                return parsed
     if not text.strip():
         out["warnings"].append("No text could be read from this PDF — it may be a scanned image.")
     return out
@@ -1418,9 +1287,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         con.close()
         today = now_ist().date()
         if unread:
-            warnings = ["We could not read details from this PDF — please fill in the amount and details yourself."]
-        elif parsed.get("ocr"):
-            warnings.append("This was a scanned PDF, read automatically — please check every field carefully before saving.")
+            warnings = ["Fill the details yourself for this bill."]
         bill_date = parsed["bill_date"] or today.isoformat()
         try:
             due_date = (date.fromisoformat(bill_date) + timedelta(days=30)).isoformat()
@@ -1559,7 +1426,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <label style="display:block">Amount received (₹)<br><input name="amount" type="number" step="0.01" placeholder="Amount received" required></label>
 <label style="display:block">TDS deducted by client (₹)<br><input name="tds_amount" type="number" step="0.01" min="0" value="0" placeholder="TDS deducted by client"></label>
 <input name="pay_date" type="date">
-<select name="mode"><option>Bank transfer</option><option>Cash</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
+<select name="mode"><option>Bank transfer</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
 <label style="display:block">Paid by (if a different person/company paid)<br><input name="paid_by" placeholder="Name of person/company who actually paid"></label>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
 <label class="check-row"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
@@ -1597,7 +1464,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <label style="display:block">Amount received (₹)<br><input name="amount" type="number" step="0.01" placeholder="Amount received" required></label>
 <label style="display:block">TDS deducted by client (₹)<br><input name="tds_amount" type="number" step="0.01" min="0" value="0" placeholder="TDS deducted by client"></label>
 <input name="pay_date" type="date">
-<select name="mode"><option>Bank transfer</option><option>Cash</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
+<select name="mode"><option>Bank transfer</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
 <label style="display:block">Paid by (if a different person/company paid)<br><input name="paid_by" placeholder="Name of person/company who actually paid"></label>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
 <label class="check-row"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
