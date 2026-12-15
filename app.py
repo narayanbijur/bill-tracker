@@ -183,8 +183,10 @@ def counts_toward_billing(bill):
 def is_not_approved(bill):
     """A bill marked 'not approved': GST was charged on the bill but the
     client paid in cash without GST. Counting (Narayan, 15 Dec 2026):
-    counts in Billed and Not approved only — never in Paid or
-    Outstanding."""
+    Before the tick it is a normal bill: Billed and Outstanding.
+    Once ticked while settling, it counts in Billed and Not approved
+    only — out of Paid and Outstanding, so no double counting
+    (Narayan, 15 Dec 2026)."""
     try:
         return bool(bill["not_approved"])
     except Exception:
@@ -254,14 +256,12 @@ def billing_totals(bills, cash, tds):
       bills, shown separately and never outstanding."""
     counted = [b for b in bills if counts_toward_billing(b)]
     billed = sum(b["total"] for b in counted)
-    paid = sum(_cash_received(b, cash) for b in counted
-               if not is_not_approved(b))
+    paid = sum(_cash_received(b, cash) for b in counted)
     tds_total = sum(tds.get(b["id"], 0) for b in counted)
     writeoff = sum(b["total"] - _cash_received(b, cash) - tds.get(b["id"], 0)
                    for b in counted if b["status"] in ("Settled", "Balance billed"))
     outstanding = sum(b["total"] - _cash_received(b, cash) - tds.get(b["id"], 0)
-                      for b in counted if b["status"] in OPEN_STATUSES
-                      and not is_not_approved(b))
+                      for b in counted if b["status"] in OPEN_STATUSES)
     return {"billed": billed, "paid": paid, "tds": tds_total,
             "writeoff": writeoff, "outstanding": outstanding}
 
@@ -271,7 +271,7 @@ def _balance_due(bill, cash, tds):
     is open for payment (Sent, Part-paid, Overdue); zero once the bill
     is Paid, Settled or Balance billed, so those bills never add to
     Remaining."""
-    if (bill["status"] or "") not in OPEN_STATUSES or is_not_approved(bill):
+    if (bill["status"] or "") not in OPEN_STATUSES:
         return 0
     return (bill["total"] or 0) - _cash_received(bill, cash) - tds.get(bill["id"], 0)
 
@@ -857,7 +857,7 @@ password your admin gave you, then set your own here.</p>"""))
         today = _d.today().isoformat()
         aging = {"0-30 days": 0, "31-60 days": 0, "60+ days": 0}
         for b in _money:
-            if b["status"] in ("Paid", "Settled", "Balance billed") or is_not_approved(b) or not b["due_date"] or b["due_date"] >= today:
+            if b["status"] in ("Paid", "Settled", "Balance billed") or not b["due_date"] or b["due_date"] >= today:
                 continue
             days = (_d.fromisoformat(today) - _d.fromisoformat(b["due_date"])).days
             k = "0-30 days" if days <= 30 else "31-60 days" if days <= 60 else "60+ days"
@@ -897,7 +897,7 @@ password your admin gave you, then set your own here.</p>"""))
 <div class="kpi"><span>Paid</span><b class="green">&#8377;{paid:,.2f}</b></div>
 <div class="kpi"><span>Outstanding</span><b class="red"><a href="/outstanding">&#8377;{outstanding:,.2f}</a></b></div>
 <div class="kpi kpi-notapproved"><span>Not approved</span><b class="yellow"><a href="/bills?not_approved=1">&#8377;{not_approved_total(bills):,.2f}</a></b></div></div>
-<p class="muted">Not approved = GST was charged on the bill but the client paid in cash without GST. Those bills are shown in yellow everywhere; they count in Billed and Not approved only — not in Paid or Outstanding.</p>
+<p class="muted">Not approved = GST was charged on the bill but the client paid in cash without GST. Those bills are shown in yellow everywhere; before ticking, a bill counts in Billed and Outstanding as usual; once ticked while settling, it counts in Billed and Not approved only — out of Paid and Outstanding.</p>
 <p class="muted">Draft bills (not counted above): &#8377;{draft_total:,.2f} — a bill counts toward billed and outstanding from the day it is Sent, Final or pro forma.</p>
 <div class="card"><b>Overdue bills: <span class="red">{len(overdue)}</span></b> &nbsp;|&nbsp;
 Check <a href="/not-billed">Not billed yet</a> before month-end so no company is missed.</div>
@@ -1144,12 +1144,10 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         if view not in ("paid", "remaining"):
             view = ""
         _counted = [r for r in rows if counts_toward_billing(r)]
-        _paid_total = sum(_cash_received(r, _cash) for r in _counted
-                          if not is_not_approved(r))
+        _paid_total = sum(_cash_received(r, _cash) for r in _counted)
         _remaining_total = sum(_balance_due(r, _cash, _tds) for r in _counted)
         if view == "paid":
-            rows = [r for r in _counted if _cash_received(r, _cash) > 0
-                    and not is_not_approved(r)]
+            rows = [r for r in _counted if _cash_received(r, _cash) > 0]
         elif view == "remaining":
             rows = [r for r in _counted if _balance_due(r, _cash, _tds) > 0]
 
