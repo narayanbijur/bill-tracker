@@ -194,9 +194,13 @@ def is_not_approved(bill):
 
 
 def not_approved_total(bills):
-    """Total of not-approved bills that count toward billing (non-Draft)."""
+    """Total of bills ticked Not approved at settlement (Settled).
+
+    Before the tick a bill is Billed + Outstanding as usual, so it
+    must not enter this total early or it would double-count."""
     return sum(b["total"] for b in bills
-               if counts_toward_billing(b) and is_not_approved(b))
+               if counts_toward_billing(b) and is_not_approved(b)
+               and b["status"] == "Settled")
 
 
 def row_class(bill):
