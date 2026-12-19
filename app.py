@@ -40,6 +40,9 @@ DB = os.path.join(BASE, "bill_tracker.db")
 PORT = int(os.environ.get("BILL_TRACKER_PORT", "8000"))
 SESSIONS = {}  # token -> (username, role)
 STATUSES = ["Draft", "Sent", "Paid", "Part-paid", "Overdue", "Settled", "Balance billed"]
+RECEIVED_UNDER_NAMES = ["NMR Associates", "G R & Associates", "Narayan Bijur",
+    "Amith Kumar Bijur", "Dinesh Kumar", "Vipin L Thakur", "Amol Gole",
+    "Rohit Agarwal", "Geeta Agarwal"]
 CYCLES = ["Monthly", "Quarterly", "Yearly", "One-time"]
 
 
@@ -1376,7 +1379,15 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             c.email AS cemail, c.office AS coffice FROM bills b
             JOIN clients c ON c.id=b.client_id WHERE b.id=?""", (bill_id,)).fetchone()
         _pays = con.execute("SELECT * FROM payments WHERE bill_id=? ORDER BY id", (bill_id,)).fetchall() if r else []
+        _firm_names = [x["issued_by"] for x in con.execute(
+            "SELECT DISTINCT issued_by FROM bills WHERE issued_by<>'' AND issued_by IS NOT NULL ORDER BY issued_by").fetchall()]
         con.close()
+        _ru_names = list(RECEIVED_UNDER_NAMES)
+        for _n in _firm_names:
+            if _n not in _ru_names:
+                _ru_names.append(_n)
+        _ru_opts = '<option value="">Same name as billed (leave blank)</option>' + "".join(
+            f'<option value="{esc(_n)}">{esc(_n)}</option>' for _n in _ru_names)
         if not r:
             return self.send_html(page("Bill not found", u, "<p>No such bill.</p>"), 404)
         if u[1] != "admin" and r["created_by"] != u[0]:
@@ -1443,7 +1454,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <input name="pay_date" type="date">
 <select name="mode"><option>Bank transfer</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
 <label style="display:block">Paid by (if a different person/company paid)<br><input name="paid_by" placeholder="Name of person/company who actually paid"></label>
-<label style="display:block">Received under (if payment received in another name, e.g. billed under Narayan, received under Dinesh)<br><input name="received_under" placeholder="Name under which payment was received"></label>
+<label style="display:block">Received under (if payment received in another name, e.g. billed under Narayan, received under Dinesh)<br><select name="received_under">{_ru_opts}</select></label>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
 <label class="check-row"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
 <label class="check-row"><input type="checkbox" name="not_approved_cash" value="1"> Not approved — cash payment, settle this bill (GST charged, but paid in cash without GST)</label>
@@ -1482,7 +1493,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
 <input name="pay_date" type="date">
 <select name="mode"><option>Bank transfer</option><option>Cheque</option><option>UPI</option><option>Other</option></select>
 <label style="display:block">Paid by (if a different person/company paid)<br><input name="paid_by" placeholder="Name of person/company who actually paid"></label>
-<label style="display:block">Received under (if payment received in another name, e.g. billed under Narayan, received under Dinesh)<br><input name="received_under" placeholder="Name under which payment was received"></label>
+<label style="display:block">Received under (if payment received in another name, e.g. billed under Narayan, received under Dinesh)<br><select name="received_under">{_ru_opts}</select></label>
 <input name="note" placeholder="Note (e.g. cheque no., UTR)">
 <label class="check-row"><input type="checkbox" name="final_settlement" value="1"> This payment is the final settlement — close this bill even if a balance remains</label>
 <label class="check-row"><input type="checkbox" name="not_approved_cash" value="1"> Not approved — cash payment, settle this bill (GST charged, but paid in cash without GST)</label>
