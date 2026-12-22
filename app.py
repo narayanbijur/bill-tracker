@@ -896,8 +896,10 @@ password your admin gave you, then set your own here.</p>"""))
             _overdue_rows = "".join(f"<tr{row_class(b)}><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - _cash_received(b, _cash) - _tds.get(b['id'], 0)):,.2f}</td></tr>" for b in _my_overdue)
             self.send_html(page("Dashboard", u, f"""<div class="kpis">
 <div class="kpi"><span>My bills</span><b>{len(_mine)}</b></div>
+<div class="kpi"><span>My closed bills</span><b>{sum(1 for b in _mine if b["status"] in ("Paid", "Settled", "Balance billed"))}</b></div>
+<div class="kpi"><span>My paid bills</span><b>{sum(1 for b in _mine if b["status"] == "Paid" and not is_not_approved(b))}</b></div>
 <div class="kpi"><span>My outstanding</span><b class="red"><a href="/outstanding">&#8377;{_my_out:,.2f}</a></b></div>
-<div class="kpi kpi-notapproved"><span>My not approved</span><b class="yellow"><a href="/bills?not_approved=1">&#8377;{not_approved_total(bills):,.2f}</a></b></div></div>
+<div class="kpi kpi-notapproved"><span>My not approved ({sum(1 for b in _mine if is_not_approved(b))} bills)</span><b class="yellow"><a href="/bills?not_approved=1">&#8377;{not_approved_total(bills):,.2f}</a></b></div></div>
 <p class="muted">Your bills only — firm totals are shown to admin only.</p>
 <div class="card"><b>My overdue bills: <span class="red">{len(_my_overdue)}</span></b>
 <table><tr><th>Bill</th><th>Client</th><th>Period</th><th style="text-align:right">Balance due</th></tr>{_overdue_rows if _overdue_rows else '<tr><td colspan="4" class="muted">Nothing overdue.</td></tr>'}</table></div>
@@ -909,10 +911,11 @@ password your admin gave you, then set your own here.</p>"""))
         body = f"""<div class="kpis">
 <div class="kpi"><span>Active clients</span><b>{clients}</b></div>
 <div class="kpi"><span>Number of bills</span><b>{len(_money)}</b></div>
+<div class="kpi"><span>Closed bills</span><b>{sum(1 for b in _money if b["status"] in ("Paid", "Settled", "Balance billed"))}</b></div>
 <div class="kpi"><span>Total billed</span><b class="purple">&#8377;{billed:,.2f}</b></div>
-<div class="kpi"><span>Paid</span><b class="green">&#8377;{paid:,.2f}</b></div>
+<div class="kpi"><span>Paid ({sum(1 for b in _money if b["status"] == "Paid" and not is_not_approved(b))} bills)</span><b class="green">&#8377;{paid:,.2f}</b></div>
 <div class="kpi"><span>Outstanding</span><b class="red"><a href="/outstanding">&#8377;{outstanding:,.2f}</a></b></div>
-<div class="kpi kpi-notapproved"><span>Not approved</span><b class="yellow"><a href="/bills?not_approved=1">&#8377;{not_approved_total(bills):,.2f}</a></b></div></div>
+<div class="kpi kpi-notapproved"><span>Not approved ({sum(1 for b in _money if is_not_approved(b))} bills)</span><b class="yellow"><a href="/bills?not_approved=1">&#8377;{not_approved_total(bills):,.2f}</a></b></div></div>
 <p class="muted">Not approved = GST was charged on the bill but the client paid in cash without GST. Those bills are shown in yellow everywhere and count in Billed and Not approved only — never in Paid or Outstanding, so they are not double counted.</p>
 <p class="muted">Draft bills (not counted above): &#8377;{draft_total:,.2f} — a bill counts toward billed and outstanding from the day it is Sent, Final or pro forma.</p>
 <div class="card"><b>Overdue bills: <span class="red">{len(overdue)}</span></b> &nbsp;|&nbsp;
