@@ -42,7 +42,8 @@ SESSIONS = {}  # token -> (username, role)
 STATUSES = ["Draft", "Sent", "Paid", "Part-paid", "Overdue", "Settled", "Balance billed"]
 RECEIVED_UNDER_NAMES = ["NMR Associates", "G R & Associates", "Narayan Bijur",
     "Amith Kumar Bijur", "Dinesh Kumar", "Vipin L Thakur", "Amol Gole",
-    "Rohit Agarwal", "Geeta Agarwal"]
+    "Prashant", "Ravi"]
+RECEIVED_UNDER_EXCLUDED = {"Rohit Agarwal", "Geeta Agarwal"}
 CYCLES = ["Monthly", "Quarterly", "Yearly", "One-time"]
 
 
@@ -1386,7 +1387,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         con.close()
         _ru_names = list(RECEIVED_UNDER_NAMES)
         for _n in _firm_names:
-            if _n not in _ru_names:
+            if _n not in _ru_names and _n not in RECEIVED_UNDER_EXCLUDED:
                 _ru_names.append(_n)
         _ru_opts = '<option value="">Same name as billed (leave blank)</option>' + "".join(
             f'<option value="{esc(_n)}">{esc(_n)}</option>' for _n in _ru_names)
