@@ -871,7 +871,7 @@ password your admin gave you, then set your own here.</p>"""))
         today = _d.today().isoformat()
         aging = {"0-30 days": 0, "31-60 days": 0, "60+ days": 0}
         for b in _money:
-            if b["status"] in ("Paid", "Settled", "Balance billed") or is_not_approved(b) or not b["due_date"] or b["due_date"] >= today:
+            if b["status"] in ("Paid", "Settled") or is_not_approved(b) or not b["due_date"] or b["due_date"] >= today:
                 continue
             days = (_d.fromisoformat(today) - _d.fromisoformat(b["due_date"])).days
             k = "0-30 days" if days <= 30 else "31-60 days" if days <= 60 else "60+ days"
@@ -896,7 +896,7 @@ password your admin gave you, then set your own here.</p>"""))
             _overdue_rows = "".join(f"<tr{row_class(b)}><td><a href='/bills/{b['id']}'>{esc(b['bill_no'])}</a></td><td>{esc(b['cname'])}</td><td>{esc(b['period_label'])}</td><td class='amt'>&#8377;{(b['total'] - _cash_received(b, _cash) - _tds.get(b['id'], 0)):,.2f}</td></tr>" for b in _my_overdue)
             self.send_html(page("Dashboard", u, f"""<div class="kpis">
 <div class="kpi"><span>My bills</span><b>{len(_mine)}</b></div>
-<div class="kpi"><span>My closed bills</span><b>{sum(1 for b in _mine if b["status"] in ("Paid", "Settled", "Balance billed"))}</b></div>
+<div class="kpi"><span>My closed bills</span><b>{sum(1 for b in _mine if b["status"] in ("Paid", "Settled"))}</b></div>
 <div class="kpi"><span>My outstanding</span><b class="red"><a href="/outstanding">&#8377;{_my_out:,.2f}</a></b></div>
 <div class="kpi kpi-notapproved"><span>My not approved</span><b class="yellow"><a href="/bills?not_approved=1">&#8377;{not_approved_total(bills):,.2f}</a></b></div></div>
 <p class="muted">Your bills only — firm totals are shown to admin only.</p>
@@ -910,7 +910,7 @@ password your admin gave you, then set your own here.</p>"""))
         body = f"""<div class="kpis">
 <div class="kpi"><span>Active clients</span><b>{clients}</b></div>
 <div class="kpi"><span>Number of bills</span><b>{len(_money)}</b></div>
-<div class="kpi"><span>Closed bills</span><b>{sum(1 for b in _money if b["status"] in ("Paid", "Settled", "Balance billed"))}</b></div>
+<div class="kpi"><span>Closed bills</span><b>{sum(1 for b in _money if b["status"] in ("Paid", "Settled"))}</b></div>
 <div class="kpi"><span>Total billed</span><b class="purple">&#8377;{billed:,.2f}</b></div>
 <div class="kpi"><span>Paid</span><b class="green">&#8377;{paid:,.2f}</b></div>
 <div class="kpi"><span>Outstanding</span><b class="red"><a href="/outstanding">&#8377;{outstanding:,.2f}</a></b></div>
