@@ -871,7 +871,7 @@ password your admin gave you, then set your own here.</p>"""))
         today = _d.today().isoformat()
         aging = {"0-30 days": 0, "31-60 days": 0, "60+ days": 0}
         for b in _money:
-            if b["status"] in ("Paid", "Settled") or is_not_approved(b) or not b["due_date"] or b["due_date"] >= today:
+            if b["status"] in ("Paid", "Settled", "Balance billed") or is_not_approved(b) or not b["due_date"] or b["due_date"] >= today:
                 continue
             days = (_d.fromisoformat(today) - _d.fromisoformat(b["due_date"])).days
             k = "0-30 days" if days <= 30 else "31-60 days" if days <= 60 else "60+ days"
