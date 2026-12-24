@@ -1155,15 +1155,21 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         if search:
             rows = [r for r in rows if search in r["bill_no"].lower() or search in r["cname"].lower() or search in (r["heading"] or "").lower()]
         fy_opts = "".join(f"<option {'selected' if f == fy_filter else ''}>{f}</option>" for f in sorted({fiscal_year(r["bill_date"]) for r in rows if fiscal_year(r["bill_date"])}, reverse=True))
-        # Quick bill groups (24 Dec 2026): All bills / Part-paid /
-        # Completed / Outstanding / Not approved. Completed = Paid +
-        # Settled (the Closed bills definition). Outstanding = Sent /
+        # Quick bill groups (24 Dec 2026): All bills / Billed but not
+        # yet paid / Part-paid / Completed / Outstanding / Not
+        # approved. Billed but not yet paid = Sent / Overdue with no
+        # cash and no TDS recorded at all. Completed = Paid + Settled
+        # (the Closed bills definition). Outstanding = Sent /
         # Part-paid / Overdue bills with a balance still due.
         bill_group = qs.get("bill_group", [""])[0]
-        if bill_group not in ("part-paid", "completed", "outstanding",
-                              "not-approved"):
+        if bill_group not in ("unpaid", "part-paid", "completed",
+                              "outstanding", "not-approved"):
             bill_group = ""
-        if bill_group == "part-paid":
+        if bill_group == "unpaid":
+            rows = [r for r in rows if r["status"] in ("Sent", "Overdue")
+                    and _cash_received(r, _cash) <= 0
+                    and _tds.get(r["id"], 0) <= 0]
+        elif bill_group == "part-paid":
             rows = [r for r in rows if r["status"] == "Part-paid"]
         elif bill_group == "completed":
             rows = [r for r in rows if r["status"] in ("Paid", "Settled")]
@@ -1215,6 +1221,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
             f"<a class='tab{' active' if bill_group == name else ''}' "
             f"href='{_group_url(name)}'>{label}</a>"
             for name, label in (("", "All bills"),
+                                ("unpaid", "Billed but not yet paid"),
                                 ("part-paid", "Part-paid bills"),
                                 ("completed", "Completed bills"),
                                 ("outstanding", "Outstanding bills"),
