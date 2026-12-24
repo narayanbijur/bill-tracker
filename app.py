@@ -1155,6 +1155,23 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         if search:
             rows = [r for r in rows if search in r["bill_no"].lower() or search in r["cname"].lower() or search in (r["heading"] or "").lower()]
         fy_opts = "".join(f"<option {'selected' if f == fy_filter else ''}>{f}</option>" for f in sorted({fiscal_year(r["bill_date"]) for r in rows if fiscal_year(r["bill_date"])}, reverse=True))
+        # Quick bill groups (24 Dec 2026): All bills / Part-paid /
+        # Completed / Outstanding / Not approved. Completed = Paid +
+        # Settled (the Closed bills definition). Outstanding = Sent /
+        # Part-paid / Overdue bills with a balance still due.
+        bill_group = qs.get("bill_group", [""])[0]
+        if bill_group not in ("part-paid", "completed", "outstanding",
+                              "not-approved"):
+            bill_group = ""
+        if bill_group == "part-paid":
+            rows = [r for r in rows if r["status"] == "Part-paid"]
+        elif bill_group == "completed":
+            rows = [r for r in rows if r["status"] in ("Paid", "Settled")]
+        elif bill_group == "outstanding":
+            rows = [r for r in rows if r["status"] in OPEN_STATUSES
+                    and _balance_due(r, _cash, _tds) > 0]
+        elif bill_group == "not-approved":
+            rows = [r for r in rows if is_not_approved(r)]
         # Paid / Remaining tabs: same bills as listed above, Drafts
         # never counted. The Paid tab lists bills with cash received;
         # the Remaining tab lists bills with a balance still due.
@@ -1181,11 +1198,32 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         tr = "".join(f"<tr{row_class(r)}><td><a href='/bills/{r['id']}'>{esc(r['bill_no'])}</a></td><td><a href='/clients/{r['client_id']}'>{esc(r['cname'])}</a></td>"
                      f"<td>{esc(r['bill_kind'] or 'Final')}</td><td>{esc(r['heading'] or '')}</td><td>{esc(r['period_label'])}</td><td>{fiscal_year(r['bill_date'])}</td><td>{esc(r['bill_date'])}</td>"
                      f"{'<td class=\'amt\'>&#8377;' + format(r['total'], ',.2f') + '</td>' if u[1] == 'admin' else ''}{_amt_cells(r)}<td>{badge(r['status'])}{not_approved_badge(r)}</td><td>{esc(r['created_by'])}</td><td>{esc(r['issued_by'] or '')}</td>{'<td>' + fmt_ts(r['created_at']) + '</td>' if u[1] == 'admin' else ''}<td><a href='/edit-bill/{r['id']}'>Edit</a></td></tr>" for r in rows)
-        filt = "".join(f"<option {'selected' if s == status else ''}>{s}</option>" for s in [""] + STATUSES)
+        filt = "".join(f"<option value='{s}' {'selected' if s == status else ''}>{s or 'All statuses'}</option>" for s in [""] + STATUSES)
+
+        def _group_url(name):
+            params = {}
+            for k in ("search", "firm", "fy", "kind"):
+                v = qs.get(k, [""])[0]
+                if v:
+                    params[k] = v
+            if name:
+                params["bill_group"] = name
+            return "/bills" + ("?" + urllib.parse.urlencode(params)
+                               if params else "")
+
+        group_tabs_html = "<div class='tabs'>" + "".join(
+            f"<a class='tab{' active' if bill_group == name else ''}' "
+            f"href='{_group_url(name)}'>{label}</a>"
+            for name, label in (("", "All bills"),
+                                ("part-paid", "Part-paid bills"),
+                                ("completed", "Completed bills"),
+                                ("outstanding", "Outstanding bills"),
+                                ("not-approved", "Not approved bills"))
+        ) + "</div>"
 
         def _bill_tab_url(name):
             params = {}
-            for k in ("search", "status", "firm", "fy", "kind", "not_approved"):
+            for k in ("search", "status", "firm", "fy", "kind", "not_approved", "bill_group"):
                 v = qs.get(k, [""])[0]
                 if v:
                     params[k] = v
@@ -1202,7 +1240,7 @@ Check <a href="/not-billed">Not billed yet</a> before month-end so no company is
         else:
             summary_html = ""
         upload_form = """<form method="post" action="/upload-bill" enctype="multipart/form-data"><p><input type="file" name="bill_pdf" accept=".pdf,application/pdf" required> <button>Upload a bill PDF</button> <span class="muted">Upload a bill PDF — ours or any other — and the bill form will be filled in as far as it can be read, for you to check and complete.</span></p></form>"""
-        body = upload_form + add_bill_form_html(clients, firms) + f"""<form method="get"><input name="search" placeholder="Search bill, client or heading" value="{esc(qs.get("search", [""])[0])}">
+        body = upload_form + add_bill_form_html(clients, firms) + group_tabs_html + f"""<form method="get">{'<input type="hidden" name="bill_group" value="' + bill_group + '">' if bill_group else ''}<input name="search" placeholder="Search bill, client or heading" value="{esc(qs.get("search", [""])[0])}">
 <select name="status" onchange="this.form.submit()">{filt}</select>
 <select name="firm" onchange="this.form.submit()"><option value="">All firms</option>{firm_opts}</select>
 <select name="fy" onchange="this.form.submit()"><option value="">All fiscal years</option>{fy_opts}</select>
