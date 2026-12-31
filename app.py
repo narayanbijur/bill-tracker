@@ -907,7 +907,14 @@ password your admin gave you, then set your own here.</p>"""))
 <div class="card"><b>Recent bills</b>
 <table><tr><th>Bill</th><th>Client</th><th>Period</th><th>Status</th></tr>{str_recent}</table></div>"""))
             return
-        body = f"""<div class="kpis">
+        _del_con = db()
+        _dels = _del_con.execute("SELECT * FROM audit_log WHERE action LIKE 'DELETED%' ORDER BY id DESC LIMIT 10").fetchall()
+        _del_con.close()
+        _del_html = ""
+        if _dels:
+            _del_rows = "".join(f"<tr><td>{fmt_ts(r['at'])}</td><td><b>{esc(r['username'])}</b></td><td>{esc(r['action'])}</td><td>{esc(r['detail'])}</td></tr>" for r in _dels)
+            _del_html = f"<div class='card' style='border:3px solid #c0392b;background:#fde8e8'><b style='color:#8b1a1a'>⚠ DELETION ALERTS - staff deleted these. Check Activity log.</b><table><tr><th>When</th><th>Staff</th><th>Action</th><th>Detail</th></tr>{_del_rows}</table></div>"
+        body = _del_html + f"""<div class="kpis">
 <div class="kpi"><span>Active clients</span><b>{clients}</b></div>
 <div class="kpi"><span>Number of bills</span><b>{len(_money)}</b></div>
 <div class="kpi"><span>Closed bills</span><b>{sum(1 for b in _money if b["status"] in ("Paid", "Settled"))}</b></div>
@@ -1988,7 +1995,9 @@ Staff cannot change their own password — only an admin can, from this page.</p
                         return self.send_html(page("Delete bill", u, f"<p>This bill has payment(s) recorded — ask the admin to delete it.</p><p><a href='/bills/{f['bill_id']}'>Back to bill</a></p>"), 400)
                 con.execute("DELETE FROM payments WHERE bill_id=?", (int(f["bill_id"]),))
                 con.execute("DELETE FROM bills WHERE id=?", (int(f["bill_id"]),))
-                log_action(con, u[0], "Deleted bill", _b["bill_no"])
+                _cl = con.execute("SELECT name FROM clients WHERE id=?", (_b["client_id"],)).fetchone()
+                log_action(con, u[0], "DELETED bill - NOTIFY ADMIN",
+                           f"{_b['bill_no']} | Client: {_cl['name'] if _cl else ''} | Rs {_b['total']:,.2f} | Period: {_b['period_label']} | Status was: {_b['status']} | Deleted by {u[0]}")
                 con.commit(); con.close()
                 return self.redirect("/bills")
             if path == "/delete-client":
@@ -2004,7 +2013,7 @@ Staff cannot change their own password — only an admin can, from this page.</p
                     con.close()
                     return self.send_html(page("Delete client", u, f"<p><b>{esc(_c['name'])}</b> has {_nb} bill(s) — move or delete those bills first.</p><p><a href='/clients/{f['client_id']}'>Back to client</a></p>"), 400)
                 con.execute("DELETE FROM clients WHERE id=?", (int(f["client_id"]),))
-                log_action(con, u[0], "Deleted client", _c["name"])
+                log_action(con, u[0], "DELETED client - NOTIFY ADMIN", f"{_c['name']} | Deleted by {u[0]}")
                 con.commit(); con.close()
                 return self.redirect("/clients")
             if path == "/reassign" and u[1] == "admin":
