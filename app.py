@@ -908,7 +908,7 @@ password your admin gave you, then set your own here.</p>"""))
 <table><tr><th>Bill</th><th>Client</th><th>Period</th><th>Status</th></tr>{str_recent}</table></div>"""))
             return
         _del_con = db()
-        _dels = _del_con.execute("SELECT * FROM audit_log WHERE action LIKE 'DELETED%' ORDER BY id DESC LIMIT 10").fetchall()
+        _dels = _del_con.execute("SELECT * FROM audit_log WHERE action LIKE 'DELETED%%' ORDER BY id DESC LIMIT 10").fetchall()
         _del_con.close()
         _del_html = ""
         if _dels:
